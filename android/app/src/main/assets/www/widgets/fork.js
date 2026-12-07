@@ -1,7 +1,7 @@
 // Fork additions to the panel (loaded by main.js; can be replaced live from %APPDATA%\PhoneBox\panel\widgets\fork.js).
 //  - the calm look (styles injected below), black edges, no glow, no overview / pause buttons on the page bar
 //  - the mouse wheel and the Left / Right keys turn the pages with a short slide
-//  - now:     what Claude Code is doing right now (only Claude), with the task it was given, and the desktop app
+//  - now:     what Claude Code is doing right now (only Claude), with the task it was given
 //  - fork-pc: CPU, GPU and RAM in one quiet card (types starting with "fork-" need no catalog entry in the agent)
 //  - a small "microphone off" note at the bottom right while the microphone is muted
 import { D, METRICS, api, cfg, curPage, goPage, gpusOf, h, pages } from '../main.js';
@@ -151,13 +151,6 @@ W.now = {
     const others = h('div', 'now-others'), task = h('div', 'now-task');
     box.append(h('div', 'now-head', src, st, timer), verbEl, detail, where, others, task);
     let cur = null, conv = null, convFor = null, asked = 0, busy = false;
-    let app = null, appAsked = 0; // the Claude desktop app: { running, busy }
-    const fetchApp = async () => {
-      if (Date.now() - appAsked < 3000) return;
-      appAsked = Date.now();
-      try { app = await api('/fork/claude-desktop', 'GET', 4000); render(); } catch (_) {}
-    };
-
     const list = () => (D.work?.sessions || []).filter((s) => only.includes(s.tool))
       .sort((a, b) => (RANK[a.status] ?? 2) - (RANK[b.status] ?? 2) || (b.since || 0) - (a.since || 0));
 
@@ -175,22 +168,11 @@ W.now = {
       const all = list();
       const prev = cur?.id;
       cur = all[0] || null;
-      const appLine = app?.running ? h('div', 'o', h('span', 'now-st ' + (app.busy ? 'busy' : ''), app.busy ? 'Работает' : 'Открыт'), h('span', 'o-name', 'Приложение Claude')) : null;
       if (!cur) {
-        timer.textContent = ''; detail.textContent = ''; where.textContent = ''; others.replaceChildren(); task.replaceChildren();
-        if (app?.running) {
-          src.textContent = 'Приложение Claude';
-          st.textContent = app.busy ? 'Работает' : 'Открыто';
-          st.className = 'now-st ' + (app.busy ? 'busy' : '');
-          verbEl.classList.toggle('quiet', !app.busy);
-          verbEl.textContent = app.busy ? 'Claude отвечает или выполняет задачу' : 'Claude ждёт';
-          detail.textContent = '';
-          where.textContent = 'Что именно происходит в чате приложения, снаружи не видно';
-        } else {
-          src.textContent = 'Claude'; st.textContent = ''; st.className = 'now-st';
-          verbEl.textContent = 'Claude сейчас ничего не делает';
-          verbEl.classList.add('quiet');
-        }
+        src.textContent = 'Claude Code'; st.textContent = ''; st.className = 'now-st'; timer.textContent = '';
+        verbEl.textContent = 'Claude Code сейчас ничего не делает';
+        verbEl.classList.add('quiet');
+        detail.textContent = ''; where.textContent = ''; others.replaceChildren(); task.replaceChildren();
         return;
       }
       if (prev !== cur.id) { conv = null; fetchConv(cur, true); }
@@ -216,8 +198,7 @@ W.now = {
       const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
       task.replaceChildren(...(lastUser ? [h('b', null, 'Задача'), clip(lastUser.text.replace(/\s+/g, ' ').trim(), 220)] : []));
       const rest = all.slice(1).filter((s) => s.status === 'busy' || s.status === 'waiting').slice(0, 2);
-      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70)))),
-        ...(appLine ? [appLine] : []));
+      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70))))));
       tickTimer();
     };
 
@@ -230,40 +211,45 @@ W.now = {
     return {
       update(kind) {
         if (kind === 'work') render();
-        else if (kind === 'tick') { tickTimer(); if (cur) fetchConv(cur, false); if (box.isConnected) fetchApp(); }
+        else if (kind === 'tick') { tickTimer(); if (cur) fetchConv(cur, false); }
       },
     };
   },
 };
 
-// ------------------------------------------------------------------ pcmini: CPU / GPU / RAM in one card
+// ------------------------------------------------------------------ fork-pc: CPU / GPU / RAM, in the "Memory & disks" look
 W['fork-pc'] = W.pcmini = {
   needs: ['state'],
   create(box) {
-    const cols = [
-      { key: 'cpu', label: 'CPU', pct: (s) => METRICS.cpu.val(s), sub: (s) => s.pc?.cpuTemp != null ? Math.round(s.pc.cpuTemp) + '°' : '' },
-      { key: 'gpu', label: 'GPU', pct: (s) => METRICS.gpu.val(s), sub: (s) => { const g = (gpusOf(s) || [])[0]; return g?.temp != null ? Math.round(g.temp) + '°' : ''; } },
-      { key: 'ram', label: 'RAM', pct: (s) => METRICS.ram.pct(s), sub: (s) => s.pc?.ramTotalGb ? `${(s.pc.ramUsedGb).toFixed(1)} / ${Math.round(s.pc.ramTotalGb)} ГБ` : '' },
-    ].map((c) => {
-      const v = h('span', 'pcm-v', '—'), bar = h('i'), sub = h('div', 'pcm-s');
-      const el = h('div', 'pcm-c', h('div', 'pcm-top', h('span', 'pcm-l', c.label), v), h('div', 'pcm-bar', bar), sub);
-      el.style.setProperty('--c', `var(--${c.key})`);
-      return { ...c, v, bar, sub, el };
-    });
-    box.append(h('div', 'pcm', ...cols.map((c) => c.el)));
+    const up = h('span', 's-name');
+    const list = h('div', 'meters');
+    box.append(h('div', 's-head', h('span', 's-label', 'Компьютер'), up), list);
+    const row = (label, color) => {
+      const val = h('span', null, '—'), bar = h('i');
+      const e = h('div', 'meter', h('div', 'm-row', h('span', null, label), val), h('div', 'track', bar));
+      e.style.setProperty('--c', `var(${color})`);
+      list.append(e);
+      return { val, bar };
+    };
+    const cpu = row('CPU', '--cpu'), gpu = row('GPU', '--gpu'), ram = row('ОЗУ', '--ram');
+    const set = (r, pct, text) => {
+      r.val.textContent = text;
+      r.bar.style.width = (pct == null || isNaN(pct) ? 0 : Math.max(0, Math.min(100, pct))) + '%';
+    };
+    const deg = (v) => (v != null ? ` · ${Math.round(v)}°` : '');
     return {
       update() {
-        const s = D.state;
-        if (!s) return;
-        for (const c of cols) {
-          let p = null;
-          try { p = c.pct(s); } catch (_) {}
-          if (p == null || isNaN(p)) { c.v.textContent = '—'; c.bar.style.width = '0'; }
-          else { c.v.replaceChildren(String(Math.round(p)), h('small', null, '%')); c.bar.style.width = Math.max(0, Math.min(100, p)) + '%'; }
-          let sub = '';
-          try { sub = c.sub(s) || ''; } catch (_) {}
-          c.sub.textContent = sub;
-        }
+        const s = D.state, pc = s?.pc;
+        if (!pc) return;
+        const sec = pc.uptimeSec || 0, d = Math.floor(sec / 86400), hr = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+        up.textContent = 'работает ' + (d ? `${d} д ${hr} ч` : hr ? `${hr} ч ${m} мин` : `${m} мин`);
+        let c = null, g = null, gt = null;
+        try { c = METRICS.cpu.val(s); } catch (_) {}
+        try { g = METRICS.gpu.val(s); gt = (gpusOf(s) || []).find((x) => !x.integrated)?.temp ?? (gpusOf(s) || [])[0]?.temp; } catch (_) {}
+        set(cpu, c, c == null ? '—' : `${Math.round(c)}%${deg(pc.cpuTemp)}`);
+        set(gpu, g, g == null ? '—' : `${Math.round(g)}%${deg(gt)}`);
+        set(ram, pc.ramTotalGb ? (pc.ramUsedGb / pc.ramTotalGb) * 100 : null,
+          pc.ramTotalGb ? `${pc.ramUsedGb.toFixed(1)} / ${Math.round(pc.ramTotalGb)} ГБ` : '—');
       },
     };
   },
