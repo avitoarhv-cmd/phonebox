@@ -198,7 +198,7 @@ W.now = {
       const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
       task.replaceChildren(...(lastUser ? [h('b', null, 'Задача'), clip(lastUser.text.replace(/\s+/g, ' ').trim(), 220)] : []));
       const rest = all.slice(1).filter((s) => s.status === 'busy' || s.status === 'waiting').slice(0, 2);
-      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70))))));
+      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70)))));
       tickTimer();
     };
 
