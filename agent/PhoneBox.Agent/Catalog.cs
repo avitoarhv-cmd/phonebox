@@ -34,7 +34,7 @@ public static class Catalog
 
     private static readonly Dictionary<string, (int MinW, int MinH)> Sizes = LoadSizes();
 
-    public static bool IsWidget(string type) => Sizes.ContainsKey(type);
+    public static bool IsWidget(string type) => Sizes.ContainsKey(type) || type.StartsWith("fork-", StringComparison.Ordinal); // fork: panel-only widgets (fork.js)
 
     public static (int MinW, int MinH) MinSize(string type) => Sizes.TryGetValue(type, out var s) ? s : (1, 1);
 

@@ -18,7 +18,7 @@ namespace PhoneBox.Agent;
 ///   speed    - cursor speed on the phone (phone pixels per desktop pixel)
 ///   keys     - "arrows": only Left / Right go to the phone (to turn its pages), everything else stays on the computer;
 ///              "all": typing goes to the phone while the cursor is there; "none": the keyboard always stays on the computer
-/// Ctrl+Alt+P pauses / resumes the whole thing (for games).
+/// The tray menu's "keep the cursor on the computer" pauses it (for games).
 ///
 /// Costs nothing while no phone is connected (the hooks pass everything straight on) and nothing on Linux / macOS.
 /// </summary>
@@ -39,7 +39,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     internal static readonly string SettingsPath = Path.Combine(AppPaths.ConfigDir, "pointer.json");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
-    /// <summary>The cursor stays on the computer (tray menu, Ctrl+Alt+P).</summary>
+    /// <summary>The cursor stays on the computer (tray menu).</summary>
     public static volatile bool Paused;
 
     private volatile Settings _settings = new();
@@ -176,7 +176,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         var thread = new Thread(() => HookLoop(stoppingToken)) { IsBackground = true, Name = "pointer-share-hooks" };
         thread.Start();
         stoppingToken.Register(() => { if (_hookThreadId != 0) PostThreadMessageW(_hookThreadId, 0x0012 /* WM_QUIT */, 0, 0); });
-        log.LogInformation("pointer share: on, phone at the {Edge} edge (Ctrl+Alt+P pauses)", _settings.Edge);
+        log.LogInformation("pointer share: on, phone at the {Edge} edge", _settings.Edge);
 #endif
         return Task.CompletedTask;
     }
@@ -438,17 +438,6 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
                     case 0x11 or 0xA2 or 0xA3: _ctrl = down; break;
                     case 0x12 or 0xA4 or 0xA5: _alt = down; break;
                 }
-            // Ctrl+Alt+P: pause / resume (always, captured or not). While captured Windows never sees the modifiers go
-            // down (they are swallowed), so the tracked state counts there instead of GetAsyncKeyState.
-            var ctrlAlt = _captured && keys == "all" ? _ctrl && _alt
-                : (GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0;
-            if (down && vk == 0x50 && ctrlAlt)
-            {
-                Paused = !Paused;
-                if (Paused && _captured) Release(null);
-                log.LogInformation("pointer share: {State}", Paused ? "paused" : "resumed");
-                return 1;
-            }
             if (!_captured || keys == "none" || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
             if (keys == "arrows")
             {

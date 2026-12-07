@@ -1,9 +1,9 @@
 // Fork additions to the panel (loaded by main.js; can be replaced live from %APPDATA%\PhoneBox\panel\widgets\fork.js).
 //  - the calm look (styles injected below), black edges, no glow, no overview / pause buttons on the page bar
 //  - the mouse wheel and the Left / Right keys turn the pages with a short slide
-//  - now:    what Claude Code is doing right now (only Claude), with the task it was given
-//  - pcmini: CPU, GPU and RAM in one quiet card
-//  - a small "microphone off" note at the top while the default microphone is muted
+//  - now:     what Claude Code is doing right now (only Claude), with the task it was given, and the desktop app
+//  - fork-pc: CPU, GPU and RAM in one quiet card (types starting with "fork-" need no catalog entry in the agent)
+//  - a small "microphone off" note at the bottom right while the microphone is muted
 import { D, METRICS, api, cfg, curPage, goPage, gpusOf, h, pages } from '../main.js';
 import { W } from '../registry.js';
 
@@ -29,6 +29,7 @@ body[data-theme="calm"] #dots i { background: rgba(255,255,255,.16); }
 body[data-theme="calm"] #dots i.on { background: rgba(255,255,255,.55); }
 *:focus, *:focus-visible { outline: none !important; }
 #dots .dot:focus-visible i { box-shadow: none !important; }
+#dots .dot.on, #dots .dot { background: transparent !important; box-shadow: none !important; }
 /* the clock's status line: only the charge, the bolt in grey */
 .bat-only { color: var(--muted); font-variant-numeric: tabular-nums; filter: grayscale(1) brightness(1.1); }
 /* the "now" card */
@@ -65,7 +66,7 @@ body[data-theme="calm"] #dots i.on { background: rgba(255,255,255,.55); }
 .pcm-bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--c); transition: width .6s ease; }
 .pcm-s { font-size: .75em; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* microphone off */
-#fork-mic { position: fixed; top: 6px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 6px;
+#fork-mic { position: fixed; bottom: 4px; right: 12px; z-index: 40; display: flex; align-items: center; gap: 6px;
   padding: 3px 11px 3px 9px; border-radius: 999px; background: rgba(196,133,133,.13); color: #d29a9a; font-size: 12px; letter-spacing: .02em;
   pointer-events: none; transition: opacity .25s; }
 #fork-mic[hidden] { display: flex !important; opacity: 0; }
@@ -150,6 +151,12 @@ W.now = {
     const others = h('div', 'now-others'), task = h('div', 'now-task');
     box.append(h('div', 'now-head', src, st, timer), verbEl, detail, where, others, task);
     let cur = null, conv = null, convFor = null, asked = 0, busy = false;
+    let app = null, appAsked = 0; // the Claude desktop app: { running, busy }
+    const fetchApp = async () => {
+      if (Date.now() - appAsked < 3000) return;
+      appAsked = Date.now();
+      try { app = await api('/fork/claude-desktop', 'GET', 4000); render(); } catch (_) {}
+    };
 
     const list = () => (D.work?.sessions || []).filter((s) => only.includes(s.tool))
       .sort((a, b) => (RANK[a.status] ?? 2) - (RANK[b.status] ?? 2) || (b.since || 0) - (a.since || 0));
@@ -168,11 +175,22 @@ W.now = {
       const all = list();
       const prev = cur?.id;
       cur = all[0] || null;
+      const appLine = app?.running ? h('div', 'o', h('span', 'now-st ' + (app.busy ? 'busy' : ''), app.busy ? 'Работает' : 'Открыт'), h('span', 'o-name', 'Приложение Claude')) : null;
       if (!cur) {
-        src.textContent = 'Claude'; st.textContent = ''; st.className = 'now-st'; timer.textContent = '';
-        verbEl.textContent = 'Claude сейчас ничего не делает';
-        verbEl.classList.add('quiet');
-        detail.textContent = ''; where.textContent = ''; others.replaceChildren(); task.replaceChildren();
+        timer.textContent = ''; detail.textContent = ''; where.textContent = ''; others.replaceChildren(); task.replaceChildren();
+        if (app?.running) {
+          src.textContent = 'Приложение Claude';
+          st.textContent = app.busy ? 'Работает' : 'Открыто';
+          st.className = 'now-st ' + (app.busy ? 'busy' : '');
+          verbEl.classList.toggle('quiet', !app.busy);
+          verbEl.textContent = app.busy ? 'Claude отвечает или выполняет задачу' : 'Claude ждёт';
+          detail.textContent = '';
+          where.textContent = 'Что именно происходит в чате приложения, снаружи не видно';
+        } else {
+          src.textContent = 'Claude'; st.textContent = ''; st.className = 'now-st';
+          verbEl.textContent = 'Claude сейчас ничего не делает';
+          verbEl.classList.add('quiet');
+        }
         return;
       }
       if (prev !== cur.id) { conv = null; fetchConv(cur, true); }
@@ -198,7 +216,8 @@ W.now = {
       const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
       task.replaceChildren(...(lastUser ? [h('b', null, 'Задача'), clip(lastUser.text.replace(/\s+/g, ' ').trim(), 220)] : []));
       const rest = all.slice(1).filter((s) => s.status === 'busy' || s.status === 'waiting').slice(0, 2);
-      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70)))));
+      others.replaceChildren(...rest.map((s) => h('div', 'o', h('span', 'now-st ' + s.status, STATE(s)), h('span', 'o-name', clip(s.title || s.project || s.name || '', 70)))),
+        ...(appLine ? [appLine] : []));
       tickTimer();
     };
 
@@ -211,14 +230,14 @@ W.now = {
     return {
       update(kind) {
         if (kind === 'work') render();
-        else if (kind === 'tick') { tickTimer(); if (cur) fetchConv(cur, false); }
+        else if (kind === 'tick') { tickTimer(); if (cur) fetchConv(cur, false); if (box.isConnected) fetchApp(); }
       },
     };
   },
 };
 
 // ------------------------------------------------------------------ pcmini: CPU / GPU / RAM in one card
-W.pcmini = {
+W['fork-pc'] = W.pcmini = {
   needs: ['state'],
   create(box) {
     const cols = [
@@ -260,10 +279,8 @@ document.body.append(mic);
 async function checkMic() {
   if (document.hidden) return;
   try {
-    const d = await api('/controls/state', 'GET', 6000);
-    const ins = (d?.audio?.devices || []).filter((x) => x.direction === 'input');
-    const m = ins.find((x) => /maono|pd ?200/i.test(x.name || '')) || ins.find((x) => x.default) || null;
-    mic.hidden = !(m && m.muted);
+    const d = await api('/fork/mic', 'GET', 4000);
+    mic.hidden = d?.muted !== true;
   } catch (_) { /* keep it as it was */ }
 }
 setInterval(checkMic, 1500);
