@@ -4,12 +4,13 @@ using System.Text.Json;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// Fork: a page shows only while a program runs. A page with the option "forkRunning": "obs64,obs" is turned on while
-/// one of those processes runs (minimised or in the tray counts) and off when none does; the phone follows the saved
-/// settings as usual.
+/// Fork: a page shows only while a program runs: the page "obs" (id or title) while OBS runs (minimised or in the tray
+/// counts), hidden when it does not; the phone follows the saved settings as usual.
 /// </summary>
 public sealed class ForkPages(ConfigStore cfg, ILogger<ForkPages> log) : BackgroundService
 {
+    private static readonly (string Page, string Names)[] Programs = [("obs", "obs64,obs,obs32")];
+
     private static bool Running(string names) => names.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Any(n =>
         {
@@ -28,8 +29,10 @@ public sealed class ForkPages(ConfigStore cfg, ILogger<ForkPages> log) : Backgro
                 var changed = false;
                 foreach (var p in c.Pages ?? [])
                 {
-                    if (p.Options?.TryGetValue("forkRunning", out var v) != true || v.ValueKind != JsonValueKind.String) continue;
-                    var run = Running(v.GetString() ?? "");
+                    var names = Programs.FirstOrDefault(x => string.Equals(p.Id, x.Page, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(p.Title, x.Page, StringComparison.OrdinalIgnoreCase)).Names;
+                    if (names is null) continue;
+                    var run = Running(names);
                     if (p.Enabled == run) continue;
                     p.Enabled = run;
                     changed = true;

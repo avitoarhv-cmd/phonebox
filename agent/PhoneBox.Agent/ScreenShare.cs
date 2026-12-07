@@ -147,6 +147,8 @@ public sealed partial class PointerShare
     {
         SetThreadDpiAwarenessContext(-4);
         string? placedFor = null;
+        var tries = 0;
+        string? lastDiag = null;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -157,16 +159,26 @@ public sealed partial class PointerShare
                     // centred under the main monitor (once per size: the user may still move it by hand afterwards)
                     int x = p.L + (p.W - vm.W) / 2, y = p.B;
                     var key = $"{vm.Device}:{vm.W}x{vm.H}";
-                    if ((vm.L != x || vm.T != y) && placedFor != key)
+                    if (placedFor != key) { placedFor = key; tries = 0; }
+                    if ((vm.L != x || vm.T != y) && tries < 3)
                     {
-                        placedFor = key;
-                        if (Place(vm.Device, x, y)) { log.LogInformation("phone monitor placed under the main one at {X},{Y}", x, y); Thread.Sleep(800); continue; }
+                        tries++;
+                        _placeResult = Place(vm.Device, x, y);
+                        log.LogInformation("phone monitor: placing under the main one at {X},{Y}: {Result}", x, y, _placeResult);
+                        Thread.Sleep(1500);
+                        continue;
                     }
-                    else placedFor ??= key;
                     _primary = p;
                 }
                 Vm = vm;
                 var on = vm is not null && HasWindowOn(vm);
+                // what was seen, for checking from the settings folder (written only when it changes)
+                var diag = System.Text.Json.JsonSerializer.Serialize(new { vm, primary = _primary, screen = on, place = _placeResult, phone = _target is { } pt ? $"{pt.W}x{pt.H}" : null });
+                if (diag != lastDiag)
+                {
+                    lastDiag = diag;
+                    try { File.WriteAllText(Path.Combine(AppPaths.ConfigDir, "fork-screen.json"), diag); } catch { }
+                }
                 if (on != _screenMode)
                 {
                     _screenMode = on;
@@ -180,6 +192,7 @@ public sealed partial class PointerShare
     }
 
     private volatile VmInfo? _primary;
+    private int? _placeResult;
 
     private static (VmInfo? Vm, VmInfo? Primary) FindMonitors()
     {
@@ -200,13 +213,18 @@ public sealed partial class PointerShare
         return (vm, primary);
     }
 
-    private static bool Place(string device, int x, int y)
+    private static int Place(string device, int x, int y)
     {
-        var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>(), dmFields = 0x20 /* DM_POSITION */, dmPositionX = x, dmPositionY = y };
-        // CDS_UPDATEREGISTRY | CDS_NORESET, then apply
+        // the monitor's own current mode, with only the position changed
+        var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+        if (!EnumDisplaySettingsExW(device, -1, ref mode, 0)) return -100;
+        mode.dmFields = 0x20; // DM_POSITION
+        mode.dmPositionX = x;
+        mode.dmPositionY = y;
+        // CDS_UPDATEREGISTRY | CDS_NORESET, then apply all
         var r = ChangeDisplaySettingsExW(device, ref mode, 0, 0x1 | 0x10000000, 0);
-        ChangeDisplaySettingsExW(null, 0, 0, 0, 0);
-        return r == 0;
+        var apply = ChangeDisplaySettingsExW(null, 0, 0, 0, 0);
+        return r != 0 ? r : apply;
     }
 
     private bool HasWindowOn(VmInfo vm)
@@ -233,7 +251,8 @@ public sealed partial class PointerShare
     // ------------------------------------------------------------------ the hook's side
 
     private bool _inVm;
-    private POINT _vmLast;
+    private POINT _vmLast, _outside;
+    private bool _haveOutside;
 
     /// <summary>Phone pixels for a point on the phone's monitor: stretched over the panel, or fitted like the picture.</summary>
     private (int X, int Y) ToPhone(VmInfo vm, Target t, int x, int y)
@@ -273,9 +292,16 @@ public sealed partial class PointerShare
             var toIn = vm.Contains(p.X, p.Y);
             if (!_inVm)
             {
-                if (!toIn) return null;
-                // in through the middle of the bottom edge only, with a phone there, and not locked from the tray
-                if (t is null || Paused || !InZone(p.X)) { SetCursorPos(p.X, vm.T - 1); return 1; }
+                if (!toIn) { _outside = p; _haveOutside = true; return null; }
+                // in through the middle of the bottom edge only (when the phone's monitor is under the main one), with a
+                // phone there, and not locked from the tray; otherwise the cursor stays where it was
+                var below = _primary is { } pr && vm.T == pr.B;
+                if (t is null || Paused || (below && !InZone(p.X)))
+                {
+                    if (_haveOutside) SetCursorPos(_outside.X, _outside.Y);
+                    else if (_primary is { } pm) SetCursorPos(Math.Clamp(p.X, pm.L, pm.R - 1), Math.Clamp(p.Y, pm.T, pm.B - 1));
+                    return 1;
+                }
                 _inVm = true;
                 _vmLast = p;
                 var (x0, y0) = ToPhone(vm, t, p.X, p.Y);
@@ -288,7 +314,14 @@ public sealed partial class PointerShare
             // the phone's speed (pointer.json "speed"): phone pixels per pixel of the main monitor, as before the driver
             var k = Math.Clamp(_settings.Speed, 0.3, 5);
             double nx = _vmLast.X + (p.X - _vmLast.X) * k, ny = _vmLast.Y + (p.Y - _vmLast.Y) * k;
-            if (ny < vm.T) { LeaveVm(vm, (int)nx, t); return 1; }
+            if (ny < vm.T && _primary is { } pb && vm.T == pb.B) { LeaveVm(vm, (int)nx, t); return 1; }
+            if (!toIn && !(_primary is { } pc2 && vm.T == pc2.B))
+            {
+                // not under the main monitor: leaving through any side, natively
+                _inVm = false;
+                Post(t, "out", "{}");
+                return null;
+            }
             var cx = (int)Math.Clamp(nx, vm.L, vm.R - 1); var cy = (int)Math.Clamp(ny, vm.T, vm.B - 1);
             _vmLast = new POINT(cx, cy);
             SetCursorPos(cx, cy);

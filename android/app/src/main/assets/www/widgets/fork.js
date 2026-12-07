@@ -65,6 +65,21 @@ body[data-theme="calm"] #dots i.on { background: rgba(255,255,255,.55); }
 .pcm-bar { height: 3px; border-radius: 2px; background: rgba(255,255,255,.06); overflow: hidden; }
 .pcm-bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--c); transition: width .6s ease; }
 .pcm-s { font-size: .75em; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the PC card: room around the "Memory & disks" look */
+.fork-pc { display: flex; flex-direction: column; gap: .5em; padding: .75em 1em .85em; }
+.fork-pc .s-head { line-height: 1.3; }
+/* the microphone card */
+.fmic { display: flex; flex-direction: column; justify-content: center; gap: .6em; height: 100%; padding: .75em 1em; }
+.fmic-head { display: flex; align-items: baseline; gap: .6em; font-size: 11px; letter-spacing: .12em; color: var(--muted); font-weight: 600; }
+.fmic-state { margin-left: auto; letter-spacing: 0; font-weight: 400; color: var(--dim); }
+.fmic.off .fmic-state { color: #d29a9a; }
+.fmic-row { display: flex; align-items: center; gap: .8em; }
+.fmic-slider { flex: 1; min-width: 0; height: 26px; accent-color: var(--accent); }
+.fmic.off .fmic-slider { opacity: .35; }
+.fmic-mute { flex: none; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: var(--muted);
+  background: rgba(255,255,255,.05); border: 1px solid var(--line); }
+.fmic.off .fmic-mute { color: #d29a9a; background: rgba(196,133,133,.12); border-color: rgba(196,133,133,.25); }
+.fmic-mute svg { width: 18px; height: 18px; }
 /* microphone off */
 #fork-mic { position: fixed; bottom: 4px; right: 12px; z-index: 40; display: flex; align-items: center; gap: 6px;
   padding: 3px 11px 3px 9px; border-radius: 999px; background: rgba(196,133,133,.13); color: #d29a9a; font-size: 12px; letter-spacing: .02em;
@@ -221,6 +236,7 @@ W.now = {
 W['fork-pc'] = W.pcmini = {
   needs: ['state'],
   create(box) {
+    box.classList.add('fork-pc');
     const up = h('span', 's-name');
     const list = h('div', 'meters');
     box.append(h('div', 's-head', h('span', 's-label', 'Компьютер'), up), list);
@@ -255,19 +271,61 @@ W['fork-pc'] = W.pcmini = {
   },
 };
 
-// ------------------------------------------------------------------ microphone off
-const MIC_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.1 2.1M15 9.3V5a3 3 0 0 0-5.9-.7"/><path d="M19 10v2a7 7 0 0 1-.7 3M5 10v2a7 7 0 0 0 12 5"/><path d="M12 19v3M3 3l18 18"/></svg>';
-const mic = h('div', null);
-mic.id = 'fork-mic';
-mic.innerHTML = MIC_SVG + '<span>Микрофон выключен</span>';
-mic.hidden = true;
-document.body.append(mic);
+// ------------------------------------------------------------------ microphone: the note and the card share one reading
+const MIC_ON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>';
+const MIC_OFF_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.1 2.1M15 9.3V5a3 3 0 0 0-5.9-.7"/><path d="M19 10v2a7 7 0 0 1-.7 3M5 10v2a7 7 0 0 0 12 5"/><path d="M12 19v3M3 3l18 18"/></svg>';
+let micState = null; // { muted, volume, name }
+const micListeners = new Set();
+const micEmit = () => { for (const f of micListeners) f(micState); };
+
+const note = h('div', null);
+note.id = 'fork-mic';
+note.innerHTML = MIC_OFF_SVG + '<span>Микрофон выключен</span>';
+note.hidden = true;
+document.body.append(note);
+micListeners.add((m) => { note.hidden = m?.muted !== true; });
+
 async function checkMic() {
   if (document.hidden) return;
-  try {
-    const d = await api('/fork/mic', 'GET', 4000);
-    mic.hidden = d?.muted !== true;
-  } catch (_) { /* keep it as it was */ }
+  try { micState = await api('/fork/mic', 'GET', 4000); micEmit(); } catch (_) { /* keep it as it was */ }
 }
 setInterval(checkMic, 1500);
 setTimeout(checkMic, 800);
+
+async function setMic(q) {
+  try { micState = await api('/fork/mic?' + q, 'POST', 4000); micEmit(); } catch (_) {}
+}
+
+W['fork-mic'] = {
+  needs: [],
+  create(box) {
+    const state = h('span', 'fmic-state');
+    const slider = h('input', 'fmic-slider');
+    slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.step = '1';
+    const mute = h('button', 'fmic-mute');
+    const root = h('div', 'fmic', h('div', 'fmic-head', h('span', null, 'МИКРОФОН'), state), h('div', 'fmic-row', slider, mute));
+    box.append(root);
+    let dragging = false, sendTimer = 0;
+    slider.addEventListener('input', () => {
+      dragging = true;
+      clearTimeout(sendTimer);
+      sendTimer = setTimeout(() => setMic('volume=' + slider.value), 120);
+    });
+    slider.addEventListener('change', () => { dragging = false; setMic('volume=' + slider.value); });
+    mute.addEventListener('click', () => setMic('muted=' + (micState?.muted ? 'false' : 'true')));
+    let seen = false;
+    const show = (m) => {
+      if (root.isConnected) seen = true;
+      else if (seen) { micListeners.delete(show); return; } // the layout was rebuilt without this card
+      if (!m) { state.textContent = 'нет данных'; return; }
+      const off = m.muted === true;
+      root.classList.toggle('off', off);
+      state.textContent = off ? 'выключен' : (m.name || '').replace(/^Микрофон\s*\((.*)\)$/, '$1');
+      mute.innerHTML = off ? MIC_OFF_SVG : MIC_ON_SVG;
+      if (!dragging && m.volume != null) slider.value = String(m.volume);
+    };
+    micListeners.add(show);
+    show(micState);
+    return { update() {} };
+  },
+};

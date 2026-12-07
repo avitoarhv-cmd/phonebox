@@ -9,29 +9,49 @@ public sealed partial class ControlDeck
     private static readonly Lock _claudeGate = new();
     private static string? _micDiag;
 
+    /// <summary>The microphone the panel shows (the Maono if there is one, else the default one) and the default one.</summary>
+    private (DeckDevice? Mic, DeckDevice? Default) ForkMicDevices()
+    {
+        var audio = _native.Audio();
+        var ins = audio.Devices.Where(d => d.Direction == "input").ToList();
+        var def = ins.FirstOrDefault(d => d.Default);
+        var mic = ins.FirstOrDefault(d => d.Name.Contains("maono", StringComparison.OrdinalIgnoreCase)
+            || d.Name.Contains("PD200", StringComparison.OrdinalIgnoreCase)) ?? def;
+        var diag = System.Text.Json.JsonSerializer.Serialize(new { available = audio.Available, audio.Error,
+            inputs = ins.Select(d => new { d.Id, d.Name, d.Muted, d.Default, d.Volume }), picked = mic?.Name });
+        if (diag != _micDiag)
+        {
+            _micDiag = diag;
+            try { File.WriteAllText(Path.Combine(AppPaths.ConfigDir, "fork-mic.json"), diag); } catch { }
+        }
+        return (mic, def);
+    }
+
+    /// <summary>Read fresh every time (the deck caches the devices between its own actions, and a hotkey script can mute
+    /// the microphone behind its back). Muted: that microphone, or the default one (a virtual cable in between).</summary>
+    private object ForkMic()
+    {
+        try
+        {
+            var (mic, def) = ForkMicDevices();
+            return new { muted = mic is null ? (bool?)null : mic.Muted || def?.Muted == true, volume = mic?.Volume, name = mic?.Name };
+        }
+        catch { return new { muted = (bool?)null, volume = (int?)null, name = (string?)null }; }
+    }
+
     internal static void MapFork(IEndpointRouteBuilder app)
     {
         // read fresh every time (the deck caches the devices between its own actions, and a hotkey script can mute
         // the microphone behind its back): the Maono if there is one, else the default microphone
-        app.MapGet("/api/fork/mic", (ControlDeck deck) =>
+        app.MapGet("/api/fork/mic", (ControlDeck deck) => Results.Json(deck.ForkMic()));
+        // the panel's microphone card: volume (0-100) and / or muted, for the same microphone
+        app.MapPost("/api/fork/mic", (int? volume, bool? muted, ControlDeck deck) =>
         {
-            try
-            {
-                var audio = deck._native.Audio();
-                var ins = audio.Devices.Where(d => d.Direction == "input").ToList();
-                var mic = ins.FirstOrDefault(d => d.Name.Contains("maono", StringComparison.OrdinalIgnoreCase)
-                    || d.Name.Contains("PD200", StringComparison.OrdinalIgnoreCase)) ?? ins.FirstOrDefault(d => d.Default);
-                // what was seen, for checking from the settings folder (written only when it changes)
-                var diag = System.Text.Json.JsonSerializer.Serialize(new { available = audio.Available, audio.Error,
-                    inputs = ins.Select(d => new { d.Name, d.Muted, d.Default, d.Volume }), picked = mic?.Name });
-                if (diag != _micDiag)
-                {
-                    _micDiag = diag;
-                    try { File.WriteAllText(Path.Combine(AppPaths.ConfigDir, "fork-mic.json"), diag); } catch { }
-                }
-                return Results.Json(new { muted = mic?.Muted, name = mic?.Name });
-            }
-            catch { return Results.Json(new { muted = (bool?)null, name = (string?)null }); }
+            var (mic, _) = deck.ForkMicDevices();
+            if (mic is null) return Results.NotFound();
+            try { deck._native.Device(mic.Id, volume is { } v ? Math.Clamp(v, 0, 100) : null, muted); deck.Invalidate(); }
+            catch (Exception ex) { return Results.Problem(ex.Message); }
+            return Results.Json(deck.ForkMic());
         });
 
         // the Claude desktop app: running, and busy when its processes used the CPU since the last question (a reply

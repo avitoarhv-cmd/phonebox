@@ -514,7 +514,26 @@ public static class Shortcuts
         if (window == 0) throw new InvalidOperationException($"could not turn the display off (error {Marshal.GetLastPInvokeError()})");
         try { SendMessage(window, 0x0112 /* WM_SYSCOMMAND */, 0xF170 /* SC_MONITORPOWER */, 2 /* off */); }
         finally { DestroyWindow(window); }
+        // fork: some displays wake again by themselves after a few seconds; while nobody touched the mouse or the
+        // keyboard, they are sent off again twice (any input ends this)
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref info)) return;
+        var since = info.dwTime;
+        _ = Task.Run(async () =>
+        {
+            foreach (var wait in new[] { 3000, 5000 })
+            {
+                await Task.Delay(wait);
+                var now = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+                if (!GetLastInputInfo(ref now) || now.dwTime != since) return;
+                var w = CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0);
+                if (w == 0) return;
+                try { SendMessage(w, 0x0112, 0xF170, 2); } finally { DestroyWindow(w); }
+            }
+        });
     }
+    [StructLayout(LayoutKind.Sequential)] private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateWindowEx(uint exStyle, string className, string windowName, uint style,
         int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
