@@ -88,6 +88,10 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var link: AgentLink
     private lateinit var stream: AgentStream
     @Volatile private var resumed = false
+    // fork: the computer's mouse on the panel (ForkInput.kt / the agent's PointerShare.cs)
+    private lateinit var pointer: PointerOverlay
+    private var pointerStream: AgentStream? = null
+    private var pointerSize = Pair(0, 0)
     @Volatile private var volumeKeysFlipPages = true
     private val sensors by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager? }
     private val light = LightRelay()
@@ -478,8 +482,12 @@ class MainActivity : Activity(), SensorEventListener {
             runOnUiThread { if (!destroyed) web.evaluateJavascript(js, null) }
         }
 
+        ForkPrefs.readIntent(this, intent)
+        pointer = PointerOverlay(this, { e -> injectTouch(e) }, { e -> dispatchGenericMotionEvent(e) },
+            { if (hasWeb) web else null }, { t -> insertText(t) })
         web = createPanelWebView() ?: run { showWebViewFailure(); return }
         setContentView(web)
+        forkAttach(web)
 
         if (panelPreferences.getBoolean(STORAGE_MOVED, false)) loadPanel() else moveStorage()
         hideSystemUi()
@@ -587,6 +595,7 @@ class MainActivity : Activity(), SensorEventListener {
         val fresh = createPanelWebView() ?: run { showWebViewFailure(); return }
         web = fresh
         setContentView(fresh)
+        forkAttach(fresh)
         hideSystemUi()
         standbyApplyKeepAwake()
         loadPanel()
@@ -595,6 +604,7 @@ class MainActivity : Activity(), SensorEventListener {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        ForkPrefs.readIntent(this, intent)
         standbyNoteAgentWake(intent)
         handlePairingLink(intent)
     }
@@ -749,6 +759,36 @@ class MainActivity : Activity(), SensorEventListener {
         if (hasFocus) hideSystemUi()
     }
 
+    // ---- fork: the computer's mouse and keyboard on the panel (see ForkInput.kt)
+
+    /** Our own taps go straight to the window, past the touch filter in [dispatchTouchEvent]. */
+    private fun injectTouch(e: MotionEvent): Boolean = super.dispatchTouchEvent(e)
+
+    /** Typed text into whatever field of the page has the focus (also inside a same-origin frame). */
+    private fun insertText(t: String) {
+        if (destroyed || !hasWeb) return
+        web.evaluateJavascript("(function(t){var e=document.activeElement;" +
+            "while(e&&e.tagName==='IFRAME'){try{e=e.contentDocument.activeElement}catch(x){break}}" +
+            "if(e&&(e.isContentEditable||/^(INPUT|TEXTAREA)$/.test(e.tagName))){e.ownerDocument.execCommand('insertText',false,t)}" +
+            "})(${JSONObject.quote(t)})", null)
+    }
+
+    private fun forkAttach(panel: WebView) {
+        pointer.attach()
+        panel.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ -> if (resumed && panel === web) startPointerStream(r - l, b - t) }
+    }
+
+    /** The agent counts the cursor in the panel's pixels, so it is told the size; a new size opens a new stream. */
+    private fun startPointerStream(w: Int, h: Int) {
+        if (destroyed || !resumed || w < 50 || h < 50) return
+        if (pointerStream != null && pointerSize == Pair(w, h)) return
+        pointerStream?.stop()
+        pointerSize = Pair(w, h)
+        pointerStream = AgentStream(link, path = "/api/stream/pointer?w=$w&h=$h", retryMaxMs = 5000) { event, data ->
+            runOnUiThread { if (!destroyed) pointer.handle(event, data) }
+        }.also { it.start() }
+    }
+
     @Suppress("DEPRECATION")
     private fun hideSystemUi() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -774,6 +814,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var mouseAsFinger = false
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (ForkPrefs.dropTouch(this, event)) return true // fork: the broken touch screen is ignored
         if (Build.VERSION.SDK_INT < 23 || event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE)
             return super.dispatchTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_DOWN)
@@ -901,6 +942,8 @@ class MainActivity : Activity(), SensorEventListener {
         web.evaluateJavascript("window.onAppPause && window.onAppPause(false)", null) // the panel catches up at once
         link.searchesAutomatically = true // the automatic Wi-Fi search runs from here only, while the panel is on screen
         stream.start()
+        Kiosk.apply(this)
+        web.post { if (hasWeb) startPointerStream(web.width, web.height) }
         // the phone's own music for the Now playing widget: told about every change while the panel is on screen, and
         // handed what is playing now (the page also asks once when it starts)
         PhoneMediaMonitor.onChange = { json -> pushPhoneMedia(json) }
@@ -936,6 +979,9 @@ class MainActivity : Activity(), SensorEventListener {
         sensors?.unregisterListener(this)
         sensorHandler.removeCallbacks(lightFlush)
         stream.stop()
+        pointerStream?.stop()
+        pointerStream = null
+        if (::pointer.isInitialized) pointer.hide()
         // WebView.onPause() leaves JavaScript running: tell the panel to stop polling and refreshing while nobody sees it
         if (hasWeb) {
             web.evaluateJavascript("window.onAppPause && window.onAppPause(true)", null)
@@ -961,6 +1007,8 @@ class MainActivity : Activity(), SensorEventListener {
         sensors?.unregisterListener(this)
         sensorHandler.removeCallbacks(lightFlush)
         stream.stop()
+        pointerStream?.stop()
+        pointerStream = null
         link.trackpadSocket.close()
         link.close()
         if (hasWeb) {
@@ -1315,6 +1363,7 @@ class MainActivity : Activity(), SensorEventListener {
         @JavascriptInterface
         fun setPinned(key: String, on: Boolean) {
             if (!ok(key)) return
+            if (!on && Kiosk.isOwner(this@MainActivity)) return // fork: the kiosk keeps the panel pinned
             runOnUiThread {
                 val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
                 val pinned = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE

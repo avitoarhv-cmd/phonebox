@@ -1,0 +1,403 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading.Channels;
+
+namespace PhoneBox.Agent;
+
+/// <summary>
+/// Fork addition: the computer's mouse (and keyboard) walk over to the phone, as if it were one more monitor.
+///
+/// Moving the cursor against the configured edge of the desktop "captures" it: Windows' cursor stays parked near that
+/// edge, and every movement, click, wheel turn and key press is swallowed by low-level hooks and sent to the phone's
+/// panel over GET /api/stream/pointer (server-sent events on the existing USB tunnel). The phone draws its own cursor
+/// and turns clicks into taps inside the panel. Moving back across the same edge on the phone releases the cursor.
+///
+/// Settings: %APPDATA%\PhoneBox\pointer.json (written with the defaults on first start):
+///   enabled  - true/false
+///   edge     - "right" | "left" | "top" | "bottom": the side of the desktop where the phone sits
+///   speed    - cursor speed on the phone (phone pixels per desktop pixel)
+///   keyboard - true: typing goes to the phone while the cursor is there
+/// Ctrl+Alt+P pauses / resumes the whole thing (for games).
+///
+/// Costs nothing while no phone is connected (the hooks pass everything straight on) and nothing on Linux / macOS.
+/// </summary>
+public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
+{
+    public sealed class Settings
+    {
+        public bool Enabled { get; set; } = true;
+        public string Edge { get; set; } = "right";
+        public double Speed { get; set; } = 1.6;
+        public bool Keyboard { get; set; } = true;
+    }
+
+    internal static readonly string SettingsPath = Path.Combine(AppPaths.ConfigDir, "pointer.json");
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    private Settings _settings = new();
+
+    /// <summary>The phone that receives the cursor: its panel's size in pixels and the queue of events for it.</summary>
+    private sealed class Target(int w, int h)
+    {
+        public readonly int W = w, H = h;
+        public readonly Channel<string> Out = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+    }
+
+    private volatile Target? _target;
+    private readonly object _targetGate = new();
+
+    internal static Settings Load()
+    {
+        try
+        {
+            if (File.Exists(SettingsPath))
+                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath), Json) ?? new Settings();
+            Directory.CreateDirectory(AppPaths.ConfigDir);
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(), Json));
+        }
+        catch { /* defaults */ }
+        return new Settings();
+    }
+
+    /// <summary>GET /api/stream/pointer?w=&amp;h= — the phone's end. One phone at a time: a new connection replaces the old.</summary>
+    public static void Map(WebApplication app)
+    {
+        app.MapGet("/api/stream/pointer", async (HttpContext ctx, PointerShare share, IHostApplicationLifetime life) =>
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, life.ApplicationStopping);
+            var ct = linked.Token;
+            int.TryParse(ctx.Request.Query["w"], out var w);
+            int.TryParse(ctx.Request.Query["h"], out var h);
+            if (w < 50 || h < 50 || w > 20000 || h > 20000) return Results.BadRequest();
+            ctx.Response.ContentType = "text/event-stream";
+            ctx.Response.Headers["X-Accel-Buffering"] = "no";
+            var target = share.Attach(w, h);
+            try
+            {
+                await ctx.Response.WriteAsync("event: hello\ndata: {}\n\n", ct);
+                await ctx.Response.Body.FlushAsync(ct);
+                var reader = target.Out.Reader;
+                while (!ct.IsCancellationRequested)
+                {
+                    using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    wait.CancelAfter(TimeSpan.FromSeconds(5));
+                    bool ready;
+                    try { ready = await reader.WaitToReadAsync(wait.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { ready = true; }
+                    if (!ready) break; // replaced by a newer connection
+                    var sb = new System.Text.StringBuilder();
+                    string? pendingMove = null;
+                    while (reader.TryRead(out var e))
+                    {
+                        // consecutive moves: only the last one matters
+                        if (e.StartsWith("event: m\n", StringComparison.Ordinal)) { pendingMove = e; continue; }
+                        if (pendingMove is not null) { sb.Append(pendingMove); pendingMove = null; }
+                        sb.Append(e);
+                    }
+                    if (pendingMove is not null) sb.Append(pendingMove);
+                    if (sb.Length == 0) sb.Append("event: ping\ndata: {}\n\n");
+                    await ctx.Response.WriteAsync(sb.ToString(), ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            finally { share.Detach(target); }
+            return Results.Empty;
+        });
+    }
+
+    private Target Attach(int w, int h)
+    {
+        var t = new Target(w, h);
+        lock (_targetGate)
+        {
+            _target?.Out.Writer.TryComplete();
+            _target = t;
+        }
+        log.LogInformation("pointer share: phone attached ({W}x{H})", w, h);
+        return t;
+    }
+
+    private void Detach(Target t)
+    {
+        lock (_targetGate)
+        {
+            if (_target == t) _target = null;
+        }
+        t.Out.Writer.TryComplete();
+        log.LogInformation("pointer share: phone detached");
+    }
+
+    private static void Post(Target t, string evt, string data) => t.Out.Writer.TryWrite($"event: {evt}\ndata: {data}\n\n");
+
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _settings = Load();
+        if (!_settings.Enabled) { log.LogInformation("pointer share: off in {Path}", SettingsPath); return Task.CompletedTask; }
+#if WINDOWS
+        var thread = new Thread(() => HookLoop(stoppingToken)) { IsBackground = true, Name = "pointer-share-hooks" };
+        thread.Start();
+        stoppingToken.Register(() => { if (_hookThreadId != 0) PostThreadMessageW(_hookThreadId, 0x0012 /* WM_QUIT */, 0, 0); });
+        log.LogInformation("pointer share: on, phone at the {Edge} edge (Ctrl+Alt+P pauses)", _settings.Edge);
+#endif
+        return Task.CompletedTask;
+    }
+
+#if WINDOWS
+    // ---------------------------------------------------------------- Windows: low-level hooks
+
+    private volatile uint _hookThreadId;
+    private nint _mouseHook, _keyHook;
+    private HookProc? _mouseProc, _keyProc; // kept alive: the hooks call into these delegates
+
+    // hook-thread state
+    private bool _captured, _paused, _rearm;
+    private Target? _active;
+    private double _px, _py;
+    private POINT _park;
+    private int _lastSentX = -1, _lastSentY = -1;
+    private bool _ctrl, _alt, _shift, _lButtonDown;
+
+    private void HookLoop(CancellationToken ct)
+    {
+        _hookThreadId = GetCurrentThreadId();
+        // hook coordinates are always physical pixels: make this thread's GetSystemMetrics / SetCursorPos speak the same
+        // (per-monitor aware v2), or a desktop scaled to 125 % would never reach its "edge"
+        try { SetThreadDpiAwarenessContext(-4); } catch (EntryPointNotFoundException) { }
+        _mouseProc = MouseHook;
+        _keyProc = KeyHook;
+        var module = GetModuleHandleW(null);
+        _mouseHook = SetWindowsHookExW(14 /* WH_MOUSE_LL */, _mouseProc, module, 0);
+        _keyHook = SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, _keyProc, module, 0);
+        if (_mouseHook == 0) { log.LogWarning("pointer share: mouse hook failed ({Err})", Marshal.GetLastWin32Error()); return; }
+        try
+        {
+            while (!ct.IsCancellationRequested && GetMessageW(out var msg, 0, 0, 0) > 0)
+            {
+                TranslateMessage(ref msg);
+                DispatchMessageW(ref msg);
+            }
+        }
+        finally
+        {
+            if (_captured) Release(null);
+            if (_mouseHook != 0) UnhookWindowsHookEx(_mouseHook);
+            if (_keyHook != 0) UnhookWindowsHookEx(_keyHook);
+        }
+    }
+
+    private (int L, int T, int R, int B) Desktop()
+    {
+        int x = GetSystemMetrics(76), y = GetSystemMetrics(77), w = GetSystemMetrics(78), h = GetSystemMetrics(79);
+        return (x, y, x + w, y + h);
+    }
+
+    private bool AtEdge(POINT p, (int L, int T, int R, int B) d) => _settings.Edge switch
+    {
+        "left" => p.X <= d.L,
+        "top" => p.Y <= d.T,
+        "bottom" => p.Y >= d.B - 1,
+        _ => p.X >= d.R - 1,
+    };
+
+    private void Enter(POINT p, Target t)
+    {
+        var d = Desktop();
+        double fx = Math.Clamp((p.X - d.L) / (double)Math.Max(1, d.R - d.L), 0, 1);
+        double fy = Math.Clamp((p.Y - d.T) / (double)Math.Max(1, d.B - d.T), 0, 1);
+        const int inset = 150;
+        switch (_settings.Edge)
+        {
+            case "left": _px = t.W - 1; _py = fy * (t.H - 1); _park = new POINT(d.L + inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
+            case "top": _py = t.H - 1; _px = fx * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.T + inset); break;
+            case "bottom": _py = 0; _px = fx * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.B - inset); break;
+            default: _px = 0; _py = fy * (t.H - 1); _park = new POINT(d.R - inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
+        }
+        _captured = true;
+        _active = t;
+        _ctrl = _alt = _shift = false;
+        SetCursorPos(_park.X, _park.Y);
+        _lastSentX = (int)_px; _lastSentY = (int)_py;
+        Post(t, "in", $"{{\"x\":{_lastSentX},\"y\":{_lastSentY}}}");
+    }
+
+    /// <summary>Gives the cursor back to Windows, at the edge where it left (mapped from the phone's cursor) or at the park spot.</summary>
+    private void Release(Target? t)
+    {
+        _captured = false;
+        _rearm = true;
+        var d = Desktop();
+        var pt = _park;
+        if (t is not null)
+        {
+            double fx = _px / Math.Max(1, t.W - 1), fy = _py / Math.Max(1, t.H - 1);
+            int ex = d.L + (int)(fx * (d.R - d.L - 1)), ey = d.T + (int)(fy * (d.B - d.T - 1));
+            pt = _settings.Edge switch
+            {
+                "left" => new POINT(d.L + 3, ey),
+                "top" => new POINT(ex, d.T + 3),
+                "bottom" => new POINT(ex, d.B - 4),
+                _ => new POINT(d.R - 4, ey),
+            };
+        }
+        SetCursorPos(pt.X, pt.Y);
+        if (_active is { } a) Post(a, "out", "{}");
+        _active = null;
+    }
+
+    private nint MouseHook(int code, nint wParam, nint lParam)
+    {
+        if (code < 0) return CallNextHookEx(0, code, wParam, lParam);
+        var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+        var msg = (int)wParam;
+        var injected = (m.flags & 1) != 0;
+        try
+        {
+            if (!_captured)
+            {
+                if (msg == 0x0201) _lButtonDown = true; else if (msg == 0x0202) _lButtonDown = false;
+                if (msg != 0x0200 || injected || _paused) return CallNextHookEx(0, code, wParam, lParam);
+                var d = Desktop();
+                var edge = AtEdge(m.pt, d);
+                if (_rearm) { if (!edge) _rearm = false; return CallNextHookEx(0, code, wParam, lParam); }
+                // not while dragging a window or a selection against the edge
+                if (edge && !_lButtonDown && _target is { } t)
+                {
+                    Enter(m.pt, t);
+                    return 1;
+                }
+                return CallNextHookEx(0, code, wParam, lParam);
+            }
+
+            // captured: the phone gets everything; Windows' cursor stays parked
+            var target = _active;
+            if (target is null || target != _target) { Release(null); return 1; } // the phone went away
+            if (injected) return CallNextHookEx(0, code, wParam, lParam);
+            switch (msg)
+            {
+                case 0x0200: // WM_MOUSEMOVE
+                {
+                    double dx = (m.pt.X - _park.X) * _settings.Speed, dy = (m.pt.Y - _park.Y) * _settings.Speed;
+                    _px += dx; _py += dy;
+                    var leave = _settings.Edge switch
+                    {
+                        "left" => _px > target.W - 1,
+                        "top" => _py > target.H - 1,
+                        "bottom" => _py < 0,
+                        _ => _px < 0,
+                    };
+                    _px = Math.Clamp(_px, 0, target.W - 1);
+                    _py = Math.Clamp(_py, 0, target.H - 1);
+                    if (leave) { Release(target); return 1; }
+                    int x = (int)_px, y = (int)_py;
+                    if (x != _lastSentX || y != _lastSentY)
+                    {
+                        _lastSentX = x; _lastSentY = y;
+                        Post(target, "m", $"{{\"x\":{x},\"y\":{y}}}");
+                    }
+                    return 1;
+                }
+                case 0x0201: Post(target, "b", "{\"b\":0,\"d\":1}"); return 1; // left down
+                case 0x0202: Post(target, "b", "{\"b\":0,\"d\":0}"); return 1;
+                case 0x0204: Post(target, "b", "{\"b\":1,\"d\":1}"); return 1; // right
+                case 0x0205: Post(target, "b", "{\"b\":1,\"d\":0}"); return 1;
+                case 0x0207: Post(target, "b", "{\"b\":2,\"d\":1}"); return 1; // middle
+                case 0x0208: Post(target, "b", "{\"b\":2,\"d\":0}"); return 1;
+                case 0x020A: Post(target, "w", $"{{\"v\":{(short)(m.mouseData >> 16)}}}"); return 1; // wheel
+                case 0x020E: Post(target, "w", $"{{\"h\":{(short)(m.mouseData >> 16)}}}"); return 1; // horizontal wheel
+                default: return 1;
+            }
+        }
+        catch
+        {
+            return CallNextHookEx(0, code, wParam, lParam);
+        }
+    }
+
+    private nint KeyHook(int code, nint wParam, nint lParam)
+    {
+        if (code < 0) return CallNextHookEx(0, code, wParam, lParam);
+        var k = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+        var msg = (int)wParam;
+        var down = msg == 0x0100 || msg == 0x0104; // WM_KEYDOWN, WM_SYSKEYDOWN
+        var vk = (int)k.vkCode;
+        try
+        {
+            if (_captured)
+                switch (vk)
+                {
+                    case 0x10 or 0xA0 or 0xA1: _shift = down; break;
+                    case 0x11 or 0xA2 or 0xA3: _ctrl = down; break;
+                    case 0x12 or 0xA4 or 0xA5: _alt = down; break;
+                }
+            // Ctrl+Alt+P: pause / resume (always, captured or not). While captured Windows never sees the modifiers go
+            // down (they are swallowed), so the tracked state counts there instead of GetAsyncKeyState.
+            var ctrlAlt = _captured ? _ctrl && _alt
+                : (GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0;
+            if (down && vk == 0x50 && ctrlAlt)
+            {
+                _paused = !_paused;
+                if (_paused && _captured) Release(null);
+                log.LogInformation("pointer share: {State}", _paused ? "paused" : "resumed");
+                return 1;
+            }
+            if (!_captured || !_settings.Keyboard || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
+            // key-ups go on to Windows: harmless for a key it never saw go down, and frees one held before the capture
+            if (!down) return CallNextHookEx(0, code, wParam, lParam);
+            if (vk is 0x10 or 0x11 or 0x12 or >= 0xA0 and <= 0xA5 or 0x5B or 0x5C or 0x14) return 1;
+            var target = _active;
+            if (target is null) return 1;
+            var ch = Translate(vk, k.scanCode);
+            Post(target, "k", JsonSerializer.Serialize(new { vk, ch, c = _ctrl && !_alt, a = _alt && !_ctrl, s = _shift }));
+            return 1;
+        }
+        catch
+        {
+            return CallNextHookEx(0, code, wParam, lParam);
+        }
+    }
+
+    /// <summary>The character a key types in the foreground window's keyboard layout ("" for none).</summary>
+    private string Translate(int vk, uint scan)
+    {
+        if (_ctrl != _alt) return ""; // Ctrl+key / Alt+key: a shortcut, not text (Ctrl+Alt = AltGr types)
+        var state = new byte[256];
+        if (_shift) state[0x10] = 0x80;
+        if (_ctrl && _alt) { state[0x11] = 0x80; state[0x12] = 0x80; }
+        if ((GetKeyState(0x14) & 1) != 0) state[0x14] = 0x01;
+        var layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), out _));
+        var buf = new char[8];
+        var n = ToUnicodeEx((uint)vk, scan, state, buf, buf.Length, 0x4, layout);
+        if (n <= 0) return "";
+        var s = new string(buf, 0, n);
+        return s.Length == 1 && s[0] < 0x20 ? "" : s;
+    }
+
+    private delegate nint HookProc(int code, nint wParam, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+    [StructLayout(LayoutKind.Sequential)] private struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public nint extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public nint extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSG { public nint hwnd; public uint message; public nint wParam, lParam; public uint time; public POINT pt; public uint priv; }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern nint SetWindowsHookExW(int id, HookProc proc, nint module, uint thread);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(nint hook);
+    [DllImport("user32.dll")] private static extern nint CallNextHookEx(nint hook, int code, nint wParam, nint lParam);
+    [DllImport("user32.dll")] private static extern int GetMessageW(out MSG msg, nint hwnd, uint min, uint max);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG msg);
+    [DllImport("user32.dll")] private static extern nint DispatchMessageW(ref MSG msg);
+    [DllImport("user32.dll")] private static extern bool PostThreadMessageW(uint thread, uint msg, nint wParam, nint lParam);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int vk);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] private static extern int ToUnicodeEx(uint vk, uint scan, byte[] state, [Out] char[] buf, int size, uint flags, nint layout);
+    [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint context);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandleW(string? name);
+#endif
+}

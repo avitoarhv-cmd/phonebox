@@ -1,0 +1,68 @@
+# Personal fork: builds the Android panel (APK) and the Windows agent on every push, and puts both on the
+# "fork-latest" release of this repository for a plain download.
+name: fork build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --console=plain
+          cp app/build/outputs/apk/debug/app-debug.apk ../PhoneBox-fork.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: PhoneBox-fork.apk
+
+  agent:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish agent (self-contained, single file)
+        run: dotnet publish agent/PhoneBox.Agent -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained true -p:PublishSingleFile=true -o out --nologo
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path out/* -DestinationPath PhoneBoxAgent-fork-win-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent
+          path: PhoneBoxAgent-fork-win-x64.zip
+
+  release:
+    needs: [android, agent]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish to the fork-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete fork-latest --yes --cleanup-tag || true
+          gh release create fork-latest PhoneBox-fork.apk PhoneBoxAgent-fork-win-x64.zip \
+            --title "Fork build ${GITHUB_SHA::7}" --notes "Built from ${GITHUB_SHA} by the fork build workflow." --target "${GITHUB_SHA}"

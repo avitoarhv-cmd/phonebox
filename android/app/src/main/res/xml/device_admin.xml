@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- fork: the kiosk needs no policy of its own: lock task, keyguard and status bar come with being device owner -->
+<device-admin>
+    <uses-policies />
+</device-admin>

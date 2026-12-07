@@ -46,7 +46,21 @@
         android:supportsRtl="true"
         android:localeConfig="@xml/locales_config"
         android:theme="@style/Theme.DeskPanel"
+        android:testOnly="true"
         tools:targetApi="s">
+        <!-- fork: android:testOnly lets "adb shell dpm remove-active-admin" undo the kiosk below (install with adb install -t) -->
+
+        <!-- fork: the kiosk's device admin (ForkInput.kt). Turned on once over USB:
+             adb shell dpm set-device-owner net.oxog.phonebox.deskpanel/.KioskAdmin -->
+        <receiver
+            android:name=".KioskAdmin"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
 
         <!-- The USB key (UsbKey.kt) for the computer's "adb shell content query". DUMP is held by the adb shell and can't
              be granted to an installed app, so no other app on the phone can read it. -->

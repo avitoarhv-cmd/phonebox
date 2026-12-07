@@ -42,6 +42,9 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
     /// <summary>Android app version reported by the Android client.</summary>
     public static volatile string? AppVersion;
 
+    /// <summary>This is a personal fork (see PointerShare.cs): the automatic updates are off.</summary>
+    internal const bool ForkBuild = true;
+
     public static bool RunningInstalled => SameFolder(AppContext.BaseDirectory, InstallDir);
 
     /// <summary>The PhoneBox.app this agent runs from (macOS disk image installs), else null.</summary>
@@ -103,6 +106,9 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
         CleanupOldFiles();
         if (RunningInBundle) CleanupBundleLeftovers(BundleDir(AppContext.BaseDirectory)!);
         if (RunningInstalled) RemoveFrameworkDependentLeftovers(InstallDir, SingleFile);
+        // fork: never update from the original project's releases - they would replace this build's agent and offer
+        // its APK (signed with another key) to the phone. Updates of this fork come from its own GitHub Actions builds.
+        if (ForkBuild) return;
         await Task.Delay(TimeSpan.FromSeconds(20), ct);
         var nextCheck = DateTime.MinValue;
         while (!ct.IsCancellationRequested)

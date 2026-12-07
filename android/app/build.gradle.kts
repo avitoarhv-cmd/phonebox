@@ -23,6 +23,14 @@ android {
     }
 
     signingConfigs {
+        // fork: one fixed debug key in the repository, so every GitHub Actions build can update the installed app
+        // ("adb install -r -t") instead of each build carrying a new random key
+        getByName("debug") {
+            storeFile = rootProject.file("fork-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         val storeFile = signingValue("PHONEBOX_STORE_FILE")
         if (storeFile != null && file(storeFile).exists()) {
             create("release") {
