@@ -7,6 +7,7 @@ public sealed partial class ControlDeck
 {
     private static (long At, double CpuMs)? _claudeSample;
     private static readonly Lock _claudeGate = new();
+    private static string? _micDiag;
 
     internal static void MapFork(IEndpointRouteBuilder app)
     {
@@ -20,6 +21,14 @@ public sealed partial class ControlDeck
                 var ins = audio.Devices.Where(d => d.Direction == "input").ToList();
                 var mic = ins.FirstOrDefault(d => d.Name.Contains("maono", StringComparison.OrdinalIgnoreCase)
                     || d.Name.Contains("PD200", StringComparison.OrdinalIgnoreCase)) ?? ins.FirstOrDefault(d => d.Default);
+                // what was seen, for checking from the settings folder (written only when it changes)
+                var diag = System.Text.Json.JsonSerializer.Serialize(new { available = audio.Available, audio.Error,
+                    inputs = ins.Select(d => new { d.Name, d.Muted, d.Default, d.Volume }), picked = mic?.Name });
+                if (diag != _micDiag)
+                {
+                    _micDiag = diag;
+                    try { File.WriteAllText(Path.Combine(AppPaths.ConfigDir, "fork-mic.json"), diag); } catch { }
+                }
                 return Results.Json(new { muted = mic?.Muted, name = mic?.Name });
             }
             catch { return Results.Json(new { muted = (bool?)null, name = (string?)null }); }

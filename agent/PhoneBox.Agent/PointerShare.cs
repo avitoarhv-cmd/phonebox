@@ -92,6 +92,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
             try
             {
                 await ctx.Response.WriteAsync("event: hello\ndata: {}\n\n", ct);
+                share.SendScreenState(target);
                 await ctx.Response.Body.FlushAsync(ct);
                 var reader = target.Out.Reader;
                 while (!ct.IsCancellationRequested)
@@ -175,6 +176,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
 #if WINDOWS
         var thread = new Thread(() => HookLoop(stoppingToken)) { IsBackground = true, Name = "pointer-share-hooks" };
         thread.Start();
+        new Thread(() => ScreenLoop(stoppingToken)) { IsBackground = true, Name = "phone-monitor" }.Start();
         stoppingToken.Register(() => { if (_hookThreadId != 0) PostThreadMessageW(_hookThreadId, 0x0012 /* WM_QUIT */, 0, 0); });
         log.LogInformation("pointer share: on, phone at the {Edge} edge", _settings.Edge);
 #endif
@@ -363,6 +365,9 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
             if (!_captured)
             {
                 if (msg == 0x0201) _lButtonDown = true; else if (msg == 0x0202) _lButtonDown = false;
+                // the phone's monitor (ScreenShare.cs): Windows' own cursor goes there, no parking
+                if (VmMouse(msg, m, injected) is { } handled) return handled;
+                if (Vm is not null) return CallNextHookEx(0, code, wParam, lParam);
                 if (msg != 0x0200 || injected || Paused) return CallNextHookEx(0, code, wParam, lParam);
                 var d = Desktop();
                 var edge = AtEdge(m.pt, d);
@@ -438,6 +443,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
                     case 0x11 or 0xA2 or 0xA3: _ctrl = down; break;
                     case 0x12 or 0xA4 or 0xA5: _alt = down; break;
                 }
+            if (keys != "none" && (k.flags & 0x10) == 0 && VmArrow(vk, down)) return 1; // the panel on the phone's monitor
             if (!_captured || keys == "none" || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
             if (keys == "arrows")
             {

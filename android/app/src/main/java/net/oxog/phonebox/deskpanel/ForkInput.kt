@@ -331,3 +331,84 @@ object ForkPanel {
         emptySet()
     }
 }
+
+/**
+ * The phone's monitor on the computer (the agent's ScreenShare.cs): while a window is on it, its picture covers the
+ * panel. JPEG frames from GET /api/stream/screen (4-byte length + bytes; 0 = still alive), decoded into three bitmaps
+ * in turn so the one on screen is never the one being written.
+ */
+class ScreenView(private val activity: Activity, private val link: AgentLink) {
+    private val image = android.widget.ImageView(activity).apply {
+        setBackgroundColor(0xFF000000.toInt())
+        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        visibility = View.GONE
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    @Volatile private var running = false
+    private var thread: Thread? = null
+
+    /** Under the cursor, over the panel: call before [PointerOverlay.attach]. */
+    fun attach() {
+        (image.parent as? ViewGroup)?.removeView(image)
+        val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+        root.addView(image, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+
+    fun show(on: Boolean) = if (on) start() else stop()
+
+    private fun start() {
+        if (running) return
+        running = true
+        image.visibility = View.VISIBLE
+        thread = Thread({ loop() }, "phone-monitor").apply { isDaemon = true; start() }
+    }
+
+    fun stop() {
+        running = false
+        thread?.interrupt()
+        thread = null
+        image.visibility = View.GONE
+        image.setImageBitmap(null)
+    }
+
+    private fun loop() {
+        val pool = arrayOfNulls<android.graphics.Bitmap>(3)
+        var turn = 0
+        while (running) {
+            try {
+                val r = link.request("GET", "/api/stream/screen", 12000)
+                if (r.code != 200) { r.body.close(); Thread.sleep(1000); continue }
+                java.io.DataInputStream(java.io.BufferedInputStream(r.body, 256 * 1024)).use { input ->
+                    while (running) {
+                        val n = input.readInt()
+                        if (n <= 0) continue
+                        if (n > 30_000_000) return@use
+                        val buf = ByteArray(n)
+                        input.readFully(buf)
+                        val slot = turn++ % pool.size
+                        val opts = android.graphics.BitmapFactory.Options().apply {
+                            inMutable = true
+                            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                            pool[slot]?.let { inBitmap = it }
+                        }
+                        val bmp = try { android.graphics.BitmapFactory.decodeByteArray(buf, 0, n, opts) }
+                            catch (_: IllegalArgumentException) { // the size changed: a new bitmap for this slot
+                                opts.inBitmap = null
+                                android.graphics.BitmapFactory.decodeByteArray(buf, 0, n, opts)
+                            } ?: continue
+                        pool[slot] = bmp
+                        activity.runOnUiThread { if (running) image.setImageBitmap(bmp) }
+                    }
+                }
+            } catch (_: InterruptedException) {
+                return
+            } catch (e: Exception) {
+                if (!running) return
+                Log.w("PhoneBox", "phone monitor stream: $e")
+                try { Thread.sleep(800) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+}

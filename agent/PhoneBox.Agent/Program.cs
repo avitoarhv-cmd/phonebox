@@ -152,6 +152,7 @@ AddMonitor<SessionLockMonitor>(builder.Services);
 AddMonitor<UpdateService>(builder.Services);
 // fork: the computer's mouse and keyboard walk over to the phone (PointerShare.cs)
 AddMonitor<PointerShare>(builder.Services);
+AddMonitor<ForkPages>(builder.Services); // fork: pages shown only while their program runs (ForkPages.cs)
 AddMonitor<PrivacyMonitor>(builder.Services);
 AddMonitor<CalendarMonitor>(builder.Services);
 AddMonitor<DockerMonitor>(builder.Services);
@@ -1216,6 +1217,7 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
 // fork: the phone's end of the shared mouse (PointerShare.cs)
 PointerShare.Map(app);
 PointerShare.MapPanel(app);
+PointerShare.MapScreen(app); // fork: the phone as a monitor (ScreenShare.cs)
 ControlDeck.MapFork(app); // fork: /api/fork/mic, /api/fork/claude-desktop // fork: panel files from %APPDATA%\PhoneBox\panel (ForkPanel.cs)
 
 // Claude Code PermissionRequest hook (local only): waits for Allow / Deny from the phone, prints nothing otherwise.

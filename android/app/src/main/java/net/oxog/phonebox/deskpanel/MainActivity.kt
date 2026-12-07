@@ -90,6 +90,7 @@ class MainActivity : Activity(), SensorEventListener {
     @Volatile private var resumed = false
     // fork: the computer's mouse on the panel (ForkInput.kt / the agent's PointerShare.cs)
     private lateinit var pointer: PointerOverlay
+    private lateinit var screen: ScreenView
     private var pointerStream: AgentStream? = null
     private var pointerSize = Pair(0, 0)
     @Volatile private var volumeKeysFlipPages = true
@@ -486,6 +487,7 @@ class MainActivity : Activity(), SensorEventListener {
         pointer = PointerOverlay(this, { e -> injectTouch(e) }, { e -> dispatchGenericMotionEvent(e) },
             { if (hasWeb) web else null }, { t -> insertText(t) })
         web = createPanelWebView() ?: run { showWebViewFailure(); return }
+        screen = ScreenView(this, link)
         setContentView(web)
         forkAttach(web)
 
@@ -777,6 +779,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun forkAttach(panel: WebView) {
+        screen.attach()
         pointer.attach()
         panel.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ -> if (resumed && panel === web) startPointerStream(r - l, b - t) }
     }
@@ -791,7 +794,13 @@ class MainActivity : Activity(), SensorEventListener {
             runOnUiThread {
                 if (destroyed) return@runOnUiThread
                 // fork: a panel file changed on the computer: load the panel again with it
-                if (event == "reload") { if (hasWeb) loadPanel() } else pointer.handle(event, data)
+                when (event) {
+                    "reload" -> if (hasWeb) loadPanel()
+                    // a window on the phone's monitor: its picture over the panel
+                    "screen" -> screen.show(try { JSONObject(data).optBoolean("on") } catch (_: Exception) { false })
+                    "close" -> { screen.stop(); pointer.handle(event, data) }
+                    else -> pointer.handle(event, data)
+                }
             }
         }.also { it.start() }
     }
@@ -989,6 +998,7 @@ class MainActivity : Activity(), SensorEventListener {
         pointerStream?.stop()
         pointerStream = null
         if (::pointer.isInitialized) pointer.hide()
+        if (::screen.isInitialized) screen.stop()
         // WebView.onPause() leaves JavaScript running: tell the panel to stop polling and refreshing while nobody sees it
         if (hasWeb) {
             web.evaluateJavascript("window.onAppPause && window.onAppPause(true)", null)
