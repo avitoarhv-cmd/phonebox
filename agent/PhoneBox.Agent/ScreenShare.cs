@@ -318,6 +318,8 @@ public sealed partial class PointerShare
         return ((int)(ox + (x - vm.L) * s), (int)(oy + (y - vm.T) * s));
     }
 
+    private static bool OnOtherMonitor(VmInfo vm, POINT p) => _allMonitors.Any(m => m.Device != vm.Device && m.Contains(p.X, p.Y));
+
     private bool InZone(int x)
     {
         if (_primary is not { } p) return true;
@@ -346,7 +348,17 @@ public sealed partial class PointerShare
             var toIn = vm.Contains(p.X, p.Y);
             if (!_inVm)
             {
-                if (!toIn) { _outside = p; _haveOutside = true; return null; }
+                if (!toIn) { if (OnOtherMonitor(vm, p)) { _outside = p; _haveOutside = true; } return null; }
+                // already on the phone's monitor (the hook lost track of it): take it up again, no questions
+                if (t is not null && GetCursorPos(out var now) && vm.Contains(now.X, now.Y))
+                {
+                    _inVm = true;
+                    Trace($"resync: cursor was already on the phone at {now.X},{now.Y}");
+                    var (rx, ry) = ToPhone(vm, t, p.X, p.Y);
+                    var rs = _settings.CursorSize.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                    Post(t, "in", $"{{\"x\":{rx},\"y\":{ry},\"s\":{rs}}}");
+                    return null;
+                }
                 // in through the middle of the bottom edge only (when the phone's monitor is under the main one), with a
                 // phone there, and not locked from the tray; otherwise the cursor stays where it was
                 var below = _primary is { } pr && vm.T == pr.B;
@@ -369,7 +381,15 @@ public sealed partial class PointerShare
             if (t is null || Paused) { LeaveVm(vm, p.X, t); return 1; }
             if (!toIn)
             {
-                // out of the phone's monitor, natively (up onto the main monitor)
+                if (!OnOtherMonitor(vm, p))
+                {
+                    // past an outer edge of the phone's monitor, where there is no monitor: Windows keeps the cursor on
+                    // the edge, so it is still on the phone
+                    var (ex2, ey2) = ToPhone(vm, t, Math.Clamp(p.X, vm.L, vm.R - 1), Math.Clamp(p.Y, vm.T, vm.B - 1));
+                    Post(t, "m", $"{{\"x\":{ex2},\"y\":{ey2}}}");
+                    return null;
+                }
+                // out of the phone's monitor onto another one (up onto the main monitor), natively
                 _inVm = false;
                 Trace($"out to {p.X},{p.Y}");
                 Post(t, "out", "{}");
