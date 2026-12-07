@@ -1027,6 +1027,8 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
                 "/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb", "/usr/lib/android-sdk/platform-tools/adb"]);
             return candidates.FirstOrDefault(File.Exists);
         }
+        // fork: an adb.exe put next to the agent (copied from scrcpy's folder) comes first
+        candidates.Add(Path.Combine(AppContext.BaseDirectory, "adb.exe"));
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
             candidates.Add(Path.Combine(dir.Trim().Trim('"'), "adb.exe")); // PATH entries may be quoted
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
