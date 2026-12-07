@@ -27,14 +27,17 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
     {
         public bool Enabled { get; set; } = true;
         public string Edge { get; set; } = "right";
-        public double Speed { get; set; } = 1.6;
+        public double Speed { get; set; } = 2.4;
         public bool Keyboard { get; set; } = true;
+        /// <summary>Size of the phone's cursor: 1 = about the size of a desktop cursor on that screen.</summary>
+        public double CursorSize { get; set; } = 1.0;
     }
 
     internal static readonly string SettingsPath = Path.Combine(AppPaths.ConfigDir, "pointer.json");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
-    private Settings _settings = new();
+    private volatile Settings _settings = new();
+    private FileSystemWatcher? _watcher;
 
     /// <summary>The phone that receives the cursor: its panel's size in pixels and the queue of events for it.</summary>
     private sealed class Target(int w, int h)
@@ -50,10 +53,16 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
     {
         try
         {
+            Settings settings = new();
             if (File.Exists(SettingsPath))
-                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath), Json) ?? new Settings();
+                settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath), Json) ?? new Settings();
+            settings.Speed = Math.Clamp(settings.Speed, 0.2, 10);
+            settings.CursorSize = Math.Clamp(settings.CursorSize, 0.3, 4);
+            // written back so a setting added in a newer build shows up in the file too
+            var text = JsonSerializer.Serialize(settings, Json);
             Directory.CreateDirectory(AppPaths.ConfigDir);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(), Json));
+            if (!File.Exists(SettingsPath) || File.ReadAllText(SettingsPath) != text) File.WriteAllText(SettingsPath, text);
+            return settings;
         }
         catch { /* defaults */ }
         return new Settings();
@@ -134,6 +143,22 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _settings = Load();
+        // edits to pointer.json apply at once (speed, size, edge, keyboard); turning it off or on takes a restart
+        try
+        {
+            _watcher = new FileSystemWatcher(AppPaths.ConfigDir, "pointer.json") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size };
+            _watcher.Changed += (_, _) =>
+            {
+                Thread.Sleep(150); // let the editor finish writing
+                var fresh = Load();
+                fresh.Enabled = _settings.Enabled;
+                _settings = fresh;
+                log.LogInformation("pointer share: settings reloaded (speed {Speed}, cursor {Size})", fresh.Speed, fresh.CursorSize);
+            };
+            _watcher.EnableRaisingEvents = true;
+            stoppingToken.Register(() => _watcher.Dispose());
+        }
+        catch (Exception ex) { log.LogDebug(ex, "pointer share: no settings watcher"); }
         if (!_settings.Enabled) { log.LogInformation("pointer share: off in {Path}", SettingsPath); return Task.CompletedTask; }
 #if WINDOWS
         var thread = new Thread(() => HookLoop(stoppingToken)) { IsBackground = true, Name = "pointer-share-hooks" };
@@ -219,7 +244,8 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
         _ctrl = _alt = _shift = false;
         SetCursorPos(_park.X, _park.Y);
         _lastSentX = (int)_px; _lastSentY = (int)_py;
-        Post(t, "in", $"{{\"x\":{_lastSentX},\"y\":{_lastSentY}}}");
+        var size = _settings.CursorSize.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+        Post(t, "in", $"{{\"x\":{_lastSentX},\"y\":{_lastSentY},\"s\":{size}}}");
     }
 
     /// <summary>Gives the cursor back to Windows, at the edge where it left (mapped from the phone's cursor) or at the park spot.</summary>

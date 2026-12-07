@@ -78,12 +78,12 @@ class PointerOverlay(
     private val cursor = object : View(activity) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt(); style = Paint.Style.FILL }
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF000000.toInt(); style = Paint.Style.STROKE; strokeWidth = 2.2f * resources.displayMetrics.density
-            strokeJoin = Paint.Join.ROUND
+            color = 0xFF000000.toInt(); style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND
         }
         private val arrow = Path()
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             val u = w / 13f
+            edge.strokeWidth = maxOf(1f, u * 0.9f)
             arrow.reset()
             arrow.moveTo(1 * u, 1 * u)
             arrow.lineTo(1 * u, 16 * u)
@@ -109,9 +109,21 @@ class PointerOverlay(
     fun attach() {
         (cursor.parent as? ViewGroup)?.removeView(cursor)
         val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
-        val d = activity.resources.displayMetrics.density
-        root.addView(cursor, FrameLayout.LayoutParams((13 * 1.6f * d).toInt(), (19 * 1.6f * d).toInt()))
+        root.addView(cursor, FrameLayout.LayoutParams(1, 1))
+        resize(cursorScale)
         cursor.bringToFront()
+    }
+
+    private var cursorScale = 1f
+
+    /** Scale 1: the arrow about as tall as a desktop cursor looks on its screen (~13 dp on a phone). */
+    private fun resize(scale: Float) {
+        cursorScale = scale.coerceIn(0.3f, 4f)
+        val d = activity.resources.displayMetrics.density
+        val lp = cursor.layoutParams ?: return
+        lp.width = maxOf(6, (9 * cursorScale * d).toInt())
+        lp.height = maxOf(9, (13 * cursorScale * d).toInt())
+        cursor.layoutParams = lp
     }
 
     fun hide() {
@@ -122,7 +134,12 @@ class PointerOverlay(
     fun handle(event: String, data: String) {
         try {
             when (event) {
-                "in" -> { val j = JSONObject(data); moveTo(j.optInt("x"), j.optInt("y")); cursor.visibility = View.VISIBLE; cursor.bringToFront() }
+                "in" -> {
+                    val j = JSONObject(data)
+                    val s = j.optDouble("s", 1.0).toFloat()
+                    if (s != cursorScale) resize(s)
+                    moveTo(j.optInt("x"), j.optInt("y")); cursor.visibility = View.VISIBLE; cursor.bringToFront()
+                }
                 "out", "close" -> hide()
                 "m" -> { val j = JSONObject(data); moveTo(j.optInt("x"), j.optInt("y")); if (pressed) touch(MotionEvent.ACTION_MOVE) }
                 "b" -> button(JSONObject(data))
