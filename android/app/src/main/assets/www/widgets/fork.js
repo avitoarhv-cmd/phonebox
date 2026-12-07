@@ -286,7 +286,11 @@ note.id = 'fork-mic';
 note.innerHTML = MIC_OFF_SVG + '<span>Микрофон выключен</span>';
 note.hidden = true;
 document.body.append(note);
-micListeners.add((m) => { note.hidden = m?.muted !== true; });
+// not on the main page: its microphone card says it already
+const onHome = () => (pages[curPage]?.id || '') === 'home' || curPage === 0;
+const showNote = () => { note.hidden = micState?.muted !== true || onHome(); };
+micListeners.add(showNote);
+setInterval(showNote, 400);
 
 async function checkMic() {
   if (document.hidden) return;

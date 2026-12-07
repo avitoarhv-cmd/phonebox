@@ -134,6 +134,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
             _target = t;
         }
         log.LogInformation("pointer share: phone attached ({W}x{H})", w, h);
+        Trace($"phone attached {w}x{h}");
         return t;
     }
 
@@ -145,6 +146,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         }
         t.Out.Writer.TryComplete();
         log.LogInformation("pointer share: phone detached");
+        Trace("phone detached");
     }
 
     private static void Post(Target t, string evt, string data) => t.Out.Writer.TryWrite($"event: {evt}\ndata: {data}\n\n");

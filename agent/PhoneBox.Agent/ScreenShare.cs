@@ -27,6 +27,28 @@ public sealed partial class PointerShare
     }
 
     internal volatile VmInfo? Vm;
+
+    // a short log of what the cursor did around the phone's monitor (fork-pointer.log in the settings folder), for
+    // finding out where it went; written by the monitor thread, never from the hooks themselves
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _trace = new();
+    private void Trace(string what) { if (_trace.Count < 500) _trace.Enqueue(DateTime.Now.ToString("HH:mm:ss.fff ") + what); }
+    private void FlushTrace()
+    {
+        if (_trace.IsEmpty) return;
+        var lines = new List<string>();
+        while (_trace.TryDequeue(out var l)) lines.Add(l);
+        try
+        {
+            var file = Path.Combine(AppPaths.ConfigDir, "fork-pointer.log");
+            if (File.Exists(file) && new FileInfo(file).Length > 200_000)
+            {
+                var keep = File.ReadAllLines(file);
+                File.WriteAllLines(file, keep.Skip(keep.Length / 2));
+            }
+            File.AppendAllLines(file, lines);
+        }
+        catch { }
+    }
     private volatile bool _screenMode;
     internal bool ScreenMode => _screenMode;
 
@@ -172,8 +194,15 @@ public sealed partial class PointerShare
                 }
                 Vm = vm;
                 var on = vm is not null && HasWindowOn(vm);
+                // where Windows' cursor is, each time it changes monitor (or sits on none)
+                if (GetCursorPos(out var cp))
+                {
+                    var on2 = _allMonitors.FirstOrDefault(mm => mm.Contains(cp.X, cp.Y))?.Device ?? "NO MONITOR";
+                    if (on2 != _cursorOn) { _cursorOn = on2; Trace($"cursor now on {on2} at {cp.X},{cp.Y} (hook thinks in-phone {_inVm})"); }
+                }
+                FlushTrace();
                 // what was seen, for checking from the settings folder (written only when it changes)
-                var diag = System.Text.Json.JsonSerializer.Serialize(new { vm, primary = _primary, screen = on, place = _placeResult, phone = _target is { } pt ? $"{pt.W}x{pt.H}" : null });
+                var diag = System.Text.Json.JsonSerializer.Serialize(new { vm, primary = _primary, monitors = _allMonitors, screen = on, window = on ? _onWindow : null, place = _placeResult, phone = _target is { } pt ? $"{pt.W}x{pt.H}" : null });
                 if (diag != lastDiag)
                 {
                     lastDiag = diag;
@@ -183,6 +212,7 @@ public sealed partial class PointerShare
                 {
                     _screenMode = on;
                     log.LogInformation("phone monitor: {State}", on ? "a window is on it, showing it" : "empty, panel");
+                    Trace(on ? $"screen ON because of [{_onWindow}]" : "screen off (no window)");
                     Broadcast("screen", on ? $"{{\"on\":true,\"w\":{vm!.W},\"h\":{vm.H}}}" : "{\"on\":false}");
                 }
             }
@@ -194,9 +224,12 @@ public sealed partial class PointerShare
     private volatile VmInfo? _primary;
     private int? _placeResult;
 
+    private static List<VmInfo> _allMonitors = [];
+
     private static (VmInfo? Vm, VmInfo? Primary) FindMonitors()
     {
         VmInfo? vm = null, primary = null;
+        var all = new List<VmInfo>();
         var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf<DISPLAY_DEVICE>() };
         for (uint i = 0; EnumDisplayDevicesW(null, i, ref dd, 0); i++, dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf<DISPLAY_DEVICE>() })
         {
@@ -204,12 +237,14 @@ public sealed partial class PointerShare
             var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
             if (!EnumDisplaySettingsExW(dd.DeviceName, -1, ref mode, 0)) continue;
             var info = new VmInfo(dd.DeviceName, mode.dmPositionX, mode.dmPositionY, mode.dmPelsWidth, mode.dmPelsHeight);
+            all.Add(info);
             if ((dd.StateFlags & 4) != 0) primary = info;
             var name = dd.DeviceString ?? "";
             if (name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase) || name.Contains("IddSample", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase))
                 vm = info;
         }
+        _allMonitors = all;
         return (vm, primary);
     }
 
@@ -227,6 +262,16 @@ public sealed partial class PointerShare
         return r != 0 ? r : apply;
     }
 
+    private string? _onWindow, _cursorOn;
+
+    private static readonly HashSet<string> IgnoredClasses = new(StringComparer.Ordinal)
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "PhoneBoxPointerShield", "#32768", "tooltips_class32",
+        "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland", "Xaml_WindowedPopupClass", "ForegroundStaging", "MultitaskingViewFrame",
+        "CEF-OSC-WIDGET", "NVOpenGLPbuffer", "SysShadow", "IME", "MSCTFIME UI",
+    };
+
     private bool HasWindowOn(VmInfo vm)
     {
         var found = false;
@@ -236,13 +281,22 @@ public sealed partial class PointerShare
             if (DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out int cloaked, 4) == 0 && cloaked != 0) return true;
             var ex = GetWindowLongW(hwnd, -20);
             if ((ex & 0x80) != 0) return true; // tool windows
+            if ((ex & 0x20) != 0 && (ex & 0x80000) != 0) return true; // click-through overlays (game / chat overlays)
             var cls = new System.Text.StringBuilder(64);
             GetClassNameW(hwnd, cls, cls.Capacity);
-            if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "PhoneBoxPointerShield") return true;
+            if (IgnoredClasses.Contains(cls.ToString())) return true;
             if (!GetWindowRect(hwnd, out var r)) return true;
             int ix = Math.Max(0, Math.Min(r.Right, vm.R) - Math.Max(r.Left, vm.L)), iy = Math.Max(0, Math.Min(r.Bottom, vm.B) - Math.Max(r.Top, vm.T));
             long inside = (long)ix * iy, area = (long)Math.Max(1, r.Right - r.Left) * Math.Max(1, r.Bottom - r.Top);
-            if (inside * 2 >= area || inside * 4 >= (long)vm.W * vm.H) { found = true; return false; }
+            if (r.Right - r.Left < 160 || r.Bottom - r.Top < 120) return true; // popups, not windows
+            if (inside * 2 >= area || inside * 4 >= (long)vm.W * vm.H)
+            {
+                var title = new System.Text.StringBuilder(120);
+                GetWindowTextW(hwnd, title, title.Capacity);
+                _onWindow = $"{cls} \"{title}\" {r.Left},{r.Top} {r.Right - r.Left}x{r.Bottom - r.Top}";
+                found = true;
+                return false;
+            }
             return true;
         }, 0);
         return found;
@@ -250,7 +304,7 @@ public sealed partial class PointerShare
 
     // ------------------------------------------------------------------ the hook's side
 
-    private bool _inVm;
+    private bool _inVm, _blockedLogged;
     private POINT _vmLast, _outside;
     private bool _haveOutside;
 
@@ -298,12 +352,15 @@ public sealed partial class PointerShare
                 var below = _primary is { } pr && vm.T == pr.B;
                 if (t is null || Paused || (below && !InZone(p.X)))
                 {
+                    if (!_blockedLogged) { _blockedLogged = true; Trace($"entry blocked at {p.X},{p.Y} (phone {(t is null ? "absent" : "ok")}, paused {Paused}, below {below})"); }
                     if (_haveOutside) SetCursorPos(_outside.X, _outside.Y);
                     else if (_primary is { } pm) SetCursorPos(Math.Clamp(p.X, pm.L, pm.R - 1), Math.Clamp(p.Y, pm.T, pm.B - 1));
                     return 1;
                 }
                 _inVm = true;
+                _blockedLogged = false;
                 _vmLast = p;
+                Trace($"in at {p.X},{p.Y} (screen {_screenMode})");
                 var (x0, y0) = ToPhone(vm, t, p.X, p.Y);
                 var size = _settings.CursorSize.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
                 Post(t, "in", $"{{\"x\":{x0},\"y\":{y0},\"s\":{size}}}");
@@ -314,6 +371,7 @@ public sealed partial class PointerShare
             {
                 // out of the phone's monitor, natively (up onto the main monitor)
                 _inVm = false;
+                Trace($"out to {p.X},{p.Y}");
                 Post(t, "out", "{}");
                 return null;
             }
@@ -385,6 +443,8 @@ public sealed partial class PointerShare
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out RECT r);
     [DllImport("user32.dll")] private static extern int GetWindowLongW(nint hwnd, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(nint hwnd, System.Text.StringBuilder cls, int max);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(nint hwnd, System.Text.StringBuilder text, int max);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, int attr, out int value, int size);
 #endif
 }
