@@ -310,24 +310,19 @@ public sealed partial class PointerShare
                 return null;
             }
             if (t is null || Paused) { LeaveVm(vm, p.X, t); return 1; }
-            if (injected) return null;
-            // the phone's speed (pointer.json "speed"): phone pixels per pixel of the main monitor, as before the driver
-            var k = Math.Clamp(_settings.Speed, 0.3, 5);
-            double nx = _vmLast.X + (p.X - _vmLast.X) * k, ny = _vmLast.Y + (p.Y - _vmLast.Y) * k;
-            if (ny < vm.T && _primary is { } pb && vm.T == pb.B) { LeaveVm(vm, (int)nx, t); return 1; }
-            if (!toIn && !(_primary is { } pc2 && vm.T == pc2.B))
+            if (!toIn)
             {
-                // not under the main monitor: leaving through any side, natively
+                // out of the phone's monitor, natively (up onto the main monitor)
                 _inVm = false;
                 Post(t, "out", "{}");
                 return null;
             }
-            var cx = (int)Math.Clamp(nx, vm.L, vm.R - 1); var cy = (int)Math.Clamp(ny, vm.T, vm.B - 1);
-            _vmLast = new POINT(cx, cy);
-            SetCursorPos(cx, cy);
-            var (px, py) = ToPhone(vm, t, cx, cy);
+            // Windows moves the cursor itself (no scaling: moving it by hand here fought with Windows' own placement
+            // across monitors of different scale); only its spot goes to the phone
+            _vmLast = p;
+            var (px, py) = ToPhone(vm, t, p.X, p.Y);
             Post(t, "m", $"{{\"x\":{px},\"y\":{py}}}");
-            return 1;
+            return null;
         }
         if (!_inVm || t is null) return null;
         if (_screenMode || injected) return null; // a window is there: Windows' own clicks
