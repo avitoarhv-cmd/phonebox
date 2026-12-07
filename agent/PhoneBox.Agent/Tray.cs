@@ -101,6 +101,11 @@ public sealed class Tray : IHostedService
         // cancelled while Windows is ending the session (no adb is started then, for at most a minute): nothing to show
         var openPanel = menu.Items.Add("", null, async (_, _) => { try { await _adb.OpenPanelAsync(); } catch (OperationCanceledException) { } });
         menu.Items.Add(new ToolStripSeparator());
+        // fork: keep the cursor on the computer (PointerShare.cs); Ctrl+Alt+P does the same
+        var lockCursor = new ToolStripMenuItem("Не пускать курсор на телефон") { CheckOnClick = true };
+        lockCursor.Click += (_, _) => PointerShare.Paused = lockCursor.Checked;
+        menu.Items.Add(lockCursor);
+        menu.Items.Add(new ToolStripSeparator());
         var editConfig = menu.Items.Add("", null, (_, _) => Open("notepad.exe", AppPaths.ConfigPath));
         var openLog = menu.Items.Add("", null, (_, _) => Open("notepad.exe", AppPaths.LogPath));
         menu.Items.Add(new ToolStripSeparator());
@@ -120,6 +125,7 @@ public sealed class Tray : IHostedService
             status.Text = Status(culture);
             _icon!.Text = Tooltip(culture);
             autostart.Checked = File.Exists(AppPaths.StartupShortcut);
+            lockCursor.Checked = PointerShare.Paused;
         };
 
         _icon = new NotifyIcon

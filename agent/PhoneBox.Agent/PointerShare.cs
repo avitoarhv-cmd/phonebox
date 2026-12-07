@@ -32,10 +32,15 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         public string Keys { get; set; } = "arrows";
         /// <summary>Size of the phone's cursor: 1 = about the size of a desktop cursor on that screen.</summary>
         public double CursorSize { get; set; } = 1.0;
+        /// <summary>How much of the edge leads to the phone, centred: 1 = all of it, 0.33 = the middle third.</summary>
+        public double Zone { get; set; } = 0.33;
     }
 
     internal static readonly string SettingsPath = Path.Combine(AppPaths.ConfigDir, "pointer.json");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    /// <summary>The cursor stays on the computer (tray menu, Ctrl+Alt+P).</summary>
+    public static volatile bool Paused;
 
     private volatile Settings _settings = new();
     private FileSystemWatcher? _watcher;
@@ -59,6 +64,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
                 settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath), Json) ?? new Settings();
             settings.Speed = Math.Clamp(settings.Speed, 0.2, 10);
             settings.CursorSize = Math.Clamp(settings.CursorSize, 0.3, 4);
+            settings.Zone = Math.Clamp(settings.Zone, 0.05, 1);
             settings.Keys = settings.Keys is "all" or "none" ? settings.Keys : "arrows";
             // written back so a setting added in a newer build shows up in the file too
             var text = JsonSerializer.Serialize(settings, Json);
@@ -183,7 +189,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     private HookProc? _mouseProc, _keyProc; // kept alive: the hooks call into these delegates
 
     // hook-thread state
-    private bool _captured, _paused, _rearm;
+    private bool _captured, _rearm;
     private Target? _active;
     private double _px, _py;
     private POINT _park;
@@ -224,30 +230,49 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         return (x, y, x + w, y + h);
     }
 
-    private bool AtEdge(POINT p, (int L, int T, int R, int B) d) => _settings.Edge switch
+    private bool Horizontal => _settings.Edge is "top" or "bottom";
+
+    /// <summary>The part of the edge that leads to the phone: <see cref="Settings.Zone"/> of its length, centred.</summary>
+    private (double Start, double Len) Segment((int L, int T, int R, int B) d)
     {
-        "left" => p.X <= d.L,
-        "top" => p.Y <= d.T,
-        "bottom" => p.Y >= d.B - 1,
-        _ => p.X >= d.R - 1,
-    };
+        double from = Horizontal ? d.L : d.T, len = Horizontal ? d.R - d.L : d.B - d.T;
+        var seg = len * _settings.Zone;
+        return (from + (len - seg) / 2, Math.Max(1, seg));
+    }
+
+    private bool AtEdge(POINT p, (int L, int T, int R, int B) d)
+    {
+        var onEdge = _settings.Edge switch
+        {
+            "left" => p.X <= d.L,
+            "top" => p.Y <= d.T,
+            "bottom" => p.Y >= d.B - 1,
+            _ => p.X >= d.R - 1,
+        };
+        if (!onEdge) return false;
+        var (start, len) = Segment(d);
+        double along = Horizontal ? p.X : p.Y;
+        return along >= start && along <= start + len;
+    }
 
     private void Enter(POINT p, Target t)
     {
         var d = Desktop();
-        double fx = Math.Clamp((p.X - d.L) / (double)Math.Max(1, d.R - d.L), 0, 1);
-        double fy = Math.Clamp((p.Y - d.T) / (double)Math.Max(1, d.B - d.T), 0, 1);
+        var (start, len) = Segment(d);
+        double f = Math.Clamp(((Horizontal ? p.X : p.Y) - start) / len, 0, 1);
         const int inset = 150;
         switch (_settings.Edge)
         {
-            case "left": _px = t.W - 1; _py = fy * (t.H - 1); _park = new POINT(d.L + inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
-            case "top": _py = t.H - 1; _px = fx * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.T + inset); break;
-            case "bottom": _py = 0; _px = fx * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.B - inset); break;
-            default: _px = 0; _py = fy * (t.H - 1); _park = new POINT(d.R - inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
+            case "left": _px = t.W - 1; _py = f * (t.H - 1); _park = new POINT(d.L + inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
+            case "top": _py = t.H - 1; _px = f * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.T + inset); break;
+            case "bottom": _py = 0; _px = f * (t.W - 1); _park = new POINT(Math.Clamp(p.X, d.L + inset, d.R - inset), d.B - inset); break;
+            default: _px = 0; _py = f * (t.H - 1); _park = new POINT(d.R - inset, Math.Clamp(p.Y, d.T + inset, d.B - inset)); break;
         }
         _captured = true;
         _active = t;
         _ctrl = _alt = _shift = false;
+        // the parked cursor sits on an invisible window of ours: nothing under it lights up, and it is not drawn
+        ShowShield(_park);
         SetCursorPos(_park.X, _park.Y);
         _lastSentX = (int)_px; _lastSentY = (int)_py;
         var size = _settings.CursorSize.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
@@ -263,19 +288,68 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         var pt = _park;
         if (t is not null)
         {
-            double fx = _px / Math.Max(1, t.W - 1), fy = _py / Math.Max(1, t.H - 1);
-            int ex = d.L + (int)(fx * (d.R - d.L - 1)), ey = d.T + (int)(fy * (d.B - d.T - 1));
+            var (start, len) = Segment(d);
+            double f = Horizontal ? _px / Math.Max(1, t.W - 1) : _py / Math.Max(1, t.H - 1);
+            int a = (int)Math.Round(start + f * (len - 1));
             pt = _settings.Edge switch
             {
-                "left" => new POINT(d.L + 3, ey),
-                "top" => new POINT(ex, d.T + 3),
-                "bottom" => new POINT(ex, d.B - 4),
-                _ => new POINT(d.R - 4, ey),
+                "left" => new POINT(d.L + 3, a),
+                "top" => new POINT(a, d.T + 3),
+                "bottom" => new POINT(a, d.B - 4),
+                _ => new POINT(d.R - 4, a),
             };
         }
         SetCursorPos(pt.X, pt.Y);
-        if (_active is { } a) Post(a, "out", "{}");
+        HideShield();
+        if (_active is { } act) Post(act, "out", "{}");
         _active = null;
+    }
+
+    // ---- the shield: a nearly transparent topmost window with an empty cursor under the parked cursor
+
+    private nint _shield, _blankCursor;
+    private WndProc? _shieldProc;
+
+    private void ShowShield(POINT at)
+    {
+        try
+        {
+            if (_shield == 0)
+            {
+                var module = GetModuleHandleW(null);
+                var and = new byte[128]; Array.Fill(and, (byte)0xFF);
+                _blankCursor = CreateCursor(module, 0, 0, 32, 32, and, new byte[128]);
+                _shieldProc = (hwnd, msg, wp, lp) =>
+                {
+                    if (msg == 0x0020 /* WM_SETCURSOR */) { SetCursor(_blankCursor); return 1; }
+                    if (msg == 0x0021 /* WM_MOUSEACTIVATE */) return 3; // MA_NOACTIVATE
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                };
+                var wc = new WNDCLASSEX
+                {
+                    cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
+                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_shieldProc),
+                    hInstance = module,
+                    hCursor = _blankCursor,
+                    lpszClassName = "PhoneBoxPointerShield",
+                };
+                RegisterClassExW(ref wc);
+                // WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, WS_POPUP
+                _shield = CreateWindowExW(0x8 | 0x80 | 0x08000000 | 0x80000, "PhoneBoxPointerShield", "", 0x80000000,
+                    0, 0, 1, 1, 0, 0, module, 0);
+                if (_shield == 0) return;
+                SetLayeredWindowAttributes(_shield, 0, 1, 0x2 /* LWA_ALPHA: 1/255, still under the mouse */);
+            }
+            const int r = 220;
+            // HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW
+            SetWindowPos(_shield, -1, at.X - r, at.Y - r, 2 * r, 2 * r, 0x0010 | 0x0040);
+        }
+        catch (Exception ex) { log.LogDebug(ex, "pointer share: no shield"); }
+    }
+
+    private void HideShield()
+    {
+        if (_shield != 0) ShowWindow(_shield, 0);
     }
 
     private nint MouseHook(int code, nint wParam, nint lParam)
@@ -289,7 +363,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
             if (!_captured)
             {
                 if (msg == 0x0201) _lButtonDown = true; else if (msg == 0x0202) _lButtonDown = false;
-                if (msg != 0x0200 || injected || _paused) return CallNextHookEx(0, code, wParam, lParam);
+                if (msg != 0x0200 || injected || Paused) return CallNextHookEx(0, code, wParam, lParam);
                 var d = Desktop();
                 var edge = AtEdge(m.pt, d);
                 if (_rearm) { if (!edge) _rearm = false; return CallNextHookEx(0, code, wParam, lParam); }
@@ -304,7 +378,7 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
 
             // captured: the phone gets everything; Windows' cursor stays parked
             var target = _active;
-            if (target is null || target != _target) { Release(null); return 1; } // the phone went away
+            if (target is null || target != _target || Paused) { Release(null); return 1; } // the phone went away, or locked from the tray
             if (injected) return CallNextHookEx(0, code, wParam, lParam);
             switch (msg)
             {
@@ -370,9 +444,9 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
                 : (GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0;
             if (down && vk == 0x50 && ctrlAlt)
             {
-                _paused = !_paused;
-                if (_paused && _captured) Release(null);
-                log.LogInformation("pointer share: {State}", _paused ? "paused" : "resumed");
+                Paused = !Paused;
+                if (Paused && _captured) Release(null);
+                log.LogInformation("pointer share: {State}", Paused ? "paused" : "resumed");
                 return 1;
             }
             if (!_captured || keys == "none" || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
@@ -437,6 +511,21 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int ToUnicodeEx(uint vk, uint scan, byte[] state, [Out] char[] buf, int size, uint flags, nint layout);
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint context);
+    private delegate nint WndProc(nint hwnd, uint msg, nint wParam, nint lParam);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WNDCLASSEX
+    {
+        public uint cbSize, style; public nint lpfnWndProc; public int cbClsExtra, cbWndExtra;
+        public nint hInstance, hIcon, hCursor, hbrBackground; public string? lpszMenuName; public string lpszClassName; public nint hIconSm;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern ushort RegisterClassExW(ref WNDCLASSEX wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint CreateWindowExW(int exStyle, string cls, string name, uint style, int x, int y, int w, int h, nint parent, nint menu, nint inst, nint param);
+    [DllImport("user32.dll")] private static extern nint DefWindowProcW(nint hwnd, uint msg, nint wParam, nint lParam);
+    [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(nint hwnd, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(nint hwnd, int cmd);
+    [DllImport("user32.dll")] private static extern nint CreateCursor(nint inst, int x, int y, int w, int h, byte[] and, byte[] xor);
+    [DllImport("user32.dll")] private static extern nint SetCursor(nint cursor);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandleW(string? name);
 #endif
