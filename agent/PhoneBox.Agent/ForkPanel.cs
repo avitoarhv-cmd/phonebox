@@ -12,7 +12,7 @@ public sealed partial class PointerShare
 {
     internal static readonly string PanelDir = Path.Combine(AppPaths.ConfigDir, "panel");
     private FileSystemWatcher? _panelWatcher;
-    private Timer? _panelReload;
+    private System.Threading.Timer? _panelReload;
 
     private static string? PanelFile(string? file)
     {
@@ -46,7 +46,7 @@ public sealed partial class PointerShare
         try
         {
             Directory.CreateDirectory(PanelDir);
-            _panelReload = new Timer(_ =>
+            _panelReload = new System.Threading.Timer(_ =>
             {
                 log.LogInformation("panel overrides changed: reloading the phone's panel");
                 Broadcast("reload");
