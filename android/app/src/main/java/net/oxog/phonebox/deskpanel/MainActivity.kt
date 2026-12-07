@@ -533,6 +533,9 @@ class MainActivity : Activity(), SensorEventListener {
                 // Require the panel header so sandboxed frames cannot probe installed apps through image loads.
                 if (url.host == ASSET_HOST && url.path?.startsWith("/phoneicons/") == true &&
                     (request.method != "GET" || !fromPanel(request))) return FORBIDDEN()
+                // fork: a panel file replaced on the computer (%APPDATA%\PhoneBox\panel, see ForkInput.kt) wins
+                if (url.host == ASSET_HOST && request.method == "GET")
+                    ForkPanel.file(link, url.path ?: "", request.isForMainFrame)?.let { return it }
                 val r = assetLoader.shouldInterceptRequest(url)
                 // the panel is made of ES modules, which need a JavaScript MIME type
                 if (r != null && url.path?.endsWith(".js") == true) r.mimeType = "text/javascript"
@@ -785,7 +788,11 @@ class MainActivity : Activity(), SensorEventListener {
         pointerStream?.stop()
         pointerSize = Pair(w, h)
         pointerStream = AgentStream(link, path = "/api/stream/pointer?w=$w&h=$h", retryMaxMs = 5000) { event, data ->
-            runOnUiThread { if (!destroyed) pointer.handle(event, data) }
+            runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                // fork: a panel file changed on the computer: load the panel again with it
+                if (event == "reload") { if (hasWeb) loadPanel() } else pointer.handle(event, data)
+            }
         }.also { it.start() }
     }
 

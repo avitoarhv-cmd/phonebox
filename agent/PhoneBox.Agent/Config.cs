@@ -1307,7 +1307,7 @@ public sealed partial class ConfigStore(string path)
         c.Display ??= new();
         c.Display.Appearance?.Normalize();
         c.Display.WidgetFill = Math.Clamp(c.Display.WidgetFill, 0, 100);
-        c.Display.Theme = c.Display.Theme is "amoled" or "midnight" or "warm" or "graphite" or "white" or "instrument" or "terminal" ? c.Display.Theme : "default";
+        c.Display.Theme = c.Display.Theme is "calm" or "amoled" or "midnight" or "warm" or "graphite" or "white" or "instrument" or "terminal" ? c.Display.Theme : "default";
         c.Display.Hour12 = Hour12JsonConverter.Normalize(c.Display.Hour12);
         c.Display.WeekStart = c.Display.WeekStart is "auto" or "sunday" ? c.Display.WeekStart : "monday";
         c.Display.PageBar = c.Display.PageBar is "dots" or "auto" or "bar" or "hidden" ? c.Display.PageBar : "dots";

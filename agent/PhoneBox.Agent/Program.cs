@@ -1215,6 +1215,7 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
 
 // fork: the phone's end of the shared mouse (PointerShare.cs)
 PointerShare.Map(app);
+PointerShare.MapPanel(app); // fork: panel files from %APPDATA%\PhoneBox\panel (ForkPanel.cs)
 
 // Claude Code PermissionRequest hook (local only): waits for Allow / Deny from the phone, prints nothing otherwise.
 app.MapPost(ClaudeHook.Endpoint, async (HttpRequest req, ConfigStore cfg, ApprovalStore approvals, SessionMonitor sessions) =>

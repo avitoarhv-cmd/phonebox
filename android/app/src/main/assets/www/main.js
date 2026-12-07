@@ -8,6 +8,7 @@ import './tones.js';
 import { batteryReminder } from './battery-reminder.js';
 import { cached } from './widgets/helpers.js';
 import './widgets/basic.js';
+import './widgets/fork.js'; // fork: the "now" widget
 import './widgets/stack.js';
 import './widgets/time.js';
 import './widgets/pc.js';
@@ -1030,6 +1031,13 @@ export function olderVersion(a, b) {
 
 export function renderStatus(el, o = {}) {
   el.pbStatusOptions = o; // for onAppUpdate, which redraws the line at once
+  // fork: status "battery" keeps only the phone's charge and the charging bolt
+  if (o.status === 'battery') {
+    let text = '';
+    try { const b = bridge && JSON.parse(bridge.battery()); if (b) text = `${b.level}%${b.plugged ? ' ⚡' : ''}`; } catch (_) {}
+    el.replaceChildren(...(text ? [h('span', 'bat-only', text)] : []));
+    return;
+  }
   const via = transport();
   const name = online ? (D.state?.host || 'PC') + (via === 'wifi' ? ' · ' + t('status.wiFi') : via === 'usb' ? ' · ' + t('status.usb') : '') : online === false ? t('panel.pcNotConnected') : t('panel.connecting');
   const kids = [h('span', 'dot ' + (online ? 'on' : online === false ? 'off' : '')), h('span', null, name)];
@@ -3899,7 +3907,7 @@ function applyWallpaper(w = {}) {
 
 function applyTheme() {
   const theme = cfg.display?.theme;
-  const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal'].includes(theme) ? theme : 'default';
+  const name = ['calm', 'amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal'].includes(theme) ? theme : 'default';
   document.body.dataset.theme = name;
   // on <html> too: theme-instrument.css sets its colours there, for everything under it (#1260)
   document.documentElement.dataset.theme = name;

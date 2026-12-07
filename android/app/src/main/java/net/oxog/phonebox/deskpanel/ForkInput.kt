@@ -289,3 +289,45 @@ object Kiosk {
         else @Suppress("DEPRECATION") am.isInLockTaskMode
     }
 }
+
+/**
+ * Panel files replaced on the computer (the agent's ForkPanel.cs): the list is read once per panel load (with
+ * index.html), and only the listed files are fetched from the agent; everything else comes from the app as before.
+ * Without the agent (or over Wi-Fi, where the route is closed) the app's own files are used.
+ */
+object ForkPanel {
+    private const val PREFIX = "/assets/www/"
+    @Volatile private var listed: Set<String> = emptySet()
+
+    fun file(link: AgentLink, path: String, mainFrame: Boolean): android.webkit.WebResourceResponse? {
+        if (!path.startsWith(PREFIX)) return null
+        val file = path.removePrefix(PREFIX)
+        if (file.isEmpty() || file.contains("..")) return null
+        if (file == "index.html" && mainFrame) listed = list(link)
+        if (file !in listed) return null
+        // a panel document only as the app's own page, never in a frame (the same rule as the app's own files)
+        if (file.endsWith(".html") && !mainFrame) return null
+        return try {
+            val r = link.request("GET", "/api/fork/panel/" + android.net.Uri.encode(file, "/"), 4000)
+            if (r.code != 200) { r.body.close(); return null }
+            val mime = when (file.substringAfterLast('.')) {
+                "js" -> "text/javascript"; "css" -> "text/css"; "html" -> "text/html"
+                "ttf" -> "font/ttf"; "woff2" -> "font/woff2"; else -> "application/octet-stream"
+            }
+            android.webkit.WebResourceResponse(mime, "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), r.body)
+        } catch (e: Exception) {
+            Log.w("PhoneBox", "fork panel file $file: $e")
+            null
+        }
+    }
+
+    private fun list(link: AgentLink): Set<String> = try {
+        val r = link.request("GET", "/api/fork/panel-list", 3000)
+        if (r.code != 200) { r.body.close(); emptySet() } else {
+            val files = JSONObject(r.body.bufferedReader().use { it.readText() }).optJSONArray("files")
+            (0 until (files?.length() ?: 0)).map { files!!.getString(it) }.toSet()
+        }
+    } catch (e: Exception) {
+        emptySet()
+    }
+}

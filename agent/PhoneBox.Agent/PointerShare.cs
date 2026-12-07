@@ -16,19 +16,20 @@ namespace PhoneBox.Agent;
 ///   enabled  - true/false
 ///   edge     - "right" | "left" | "top" | "bottom": the side of the desktop where the phone sits
 ///   speed    - cursor speed on the phone (phone pixels per desktop pixel)
-///   keyboard - true: typing goes to the phone while the cursor is there
+///   keys     - "arrows": only Left / Right go to the phone (to turn its pages), everything else stays on the computer;
+///              "all": typing goes to the phone while the cursor is there; "none": the keyboard always stays on the computer
 /// Ctrl+Alt+P pauses / resumes the whole thing (for games).
 ///
 /// Costs nothing while no phone is connected (the hooks pass everything straight on) and nothing on Linux / macOS.
 /// </summary>
-public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
+public sealed partial class PointerShare(ILogger<PointerShare> log) : BackgroundService
 {
     public sealed class Settings
     {
         public bool Enabled { get; set; } = true;
         public string Edge { get; set; } = "right";
         public double Speed { get; set; } = 2.4;
-        public bool Keyboard { get; set; } = true;
+        public string Keys { get; set; } = "arrows";
         /// <summary>Size of the phone's cursor: 1 = about the size of a desktop cursor on that screen.</summary>
         public double CursorSize { get; set; } = 1.0;
     }
@@ -58,6 +59,7 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
                 settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath), Json) ?? new Settings();
             settings.Speed = Math.Clamp(settings.Speed, 0.2, 10);
             settings.CursorSize = Math.Clamp(settings.CursorSize, 0.3, 4);
+            settings.Keys = settings.Keys is "all" or "none" ? settings.Keys : "arrows";
             // written back so a setting added in a newer build shows up in the file too
             var text = JsonSerializer.Serialize(settings, Json);
             Directory.CreateDirectory(AppPaths.ConfigDir);
@@ -140,8 +142,12 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
 
     private static void Post(Target t, string evt, string data) => t.Out.Writer.TryWrite($"event: {evt}\ndata: {data}\n\n");
 
+    /// <summary>An event for the connected phone, if any (the panel's live reload, see ForkPanel.cs).</summary>
+    internal void Broadcast(string evt, string data = "{}") { if (_target is { } t) Post(t, evt, data); }
+
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        StartPanelOverrides(stoppingToken);
         _settings = Load();
         // edits to pointer.json apply at once (speed, size, edge, keyboard); turning it off or on takes a restart
         try
@@ -350,7 +356,8 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
         var vk = (int)k.vkCode;
         try
         {
-            if (_captured)
+            var keys = _settings.Keys;
+            if (_captured && keys == "all")
                 switch (vk)
                 {
                     case 0x10 or 0xA0 or 0xA1: _shift = down; break;
@@ -359,7 +366,7 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
                 }
             // Ctrl+Alt+P: pause / resume (always, captured or not). While captured Windows never sees the modifiers go
             // down (they are swallowed), so the tracked state counts there instead of GetAsyncKeyState.
-            var ctrlAlt = _captured ? _ctrl && _alt
+            var ctrlAlt = _captured && keys == "all" ? _ctrl && _alt
                 : (GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0;
             if (down && vk == 0x50 && ctrlAlt)
             {
@@ -368,7 +375,14 @@ public sealed class PointerShare(ILogger<PointerShare> log) : BackgroundService
                 log.LogInformation("pointer share: {State}", _paused ? "paused" : "resumed");
                 return 1;
             }
-            if (!_captured || !_settings.Keyboard || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
+            if (!_captured || keys == "none" || (k.flags & 0x10) != 0 /* injected */) return CallNextHookEx(0, code, wParam, lParam);
+            if (keys == "arrows")
+            {
+                // only Left / Right (the panel's pages); the rest of the keyboard keeps working on the computer
+                if (vk is not (0x25 or 0x27)) return CallNextHookEx(0, code, wParam, lParam);
+                if (down && _active is { } at) Post(at, "k", $"{{\"vk\":{vk},\"ch\":\"\"}}");
+                return 1;
+            }
             // key-ups go on to Windows: harmless for a key it never saw go down, and frees one held before the capture
             if (!down) return CallNextHookEx(0, code, wParam, lParam);
             if (vk is 0x10 or 0x11 or 0x12 or >= 0xA0 and <= 0xA5 or 0x5B or 0x5C or 0x14) return 1;
