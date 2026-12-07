@@ -34,7 +34,17 @@ public sealed partial class ControlDeck
         try
         {
             var (mic, def) = ForkMicDevices();
-            return new { muted = mic is null ? (bool?)null : mic.Muted || def?.Muted == true, volume = mic?.Volume, name = mic?.Name };
+            bool? muted = mic is null ? null : mic.Muted || def?.Muted == true;
+            // the Maono's own mute (its button, or a hotkey script talking to it over USB) is not Windows': a script
+            // can report it in mic-state.txt ("1" muted, "0" on), kept fresh every few seconds
+            var file = Path.Combine(AppPaths.ConfigDir, "mic-state.txt");
+            try
+            {
+                if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(10))
+                    muted = File.ReadAllText(file).Trim() == "1" || muted == true;
+            }
+            catch { }
+            return new { muted, volume = mic?.Volume, name = mic?.Name, id = mic?.Id };
         }
         catch { return new { muted = (bool?)null, volume = (int?)null, name = (string?)null }; }
     }

@@ -76,6 +76,9 @@ body[data-theme="calm"] #dots i.on { background: rgba(255,255,255,.55); }
 .fmic-row { display: flex; align-items: center; gap: .8em; }
 .fmic-slider { flex: 1; min-width: 0; height: 26px; accent-color: var(--accent); }
 .fmic.off .fmic-slider { opacity: .35; }
+.fmic-meter { height: 4px; border-radius: 2px; background: rgba(255,255,255,.06); overflow: hidden; }
+.fmic-meter i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--ok); transition: width .08s linear; }
+.fmic.off .fmic-meter i { width: 0 !important; }
 .fmic-mute { flex: none; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: var(--muted);
   background: rgba(255,255,255,.05); border: 1px solid var(--line); }
 .fmic.off .fmic-mute { color: #d29a9a; background: rgba(196,133,133,.12); border-color: rgba(196,133,133,.25); }
@@ -297,13 +300,15 @@ async function setMic(q) {
 }
 
 W['fork-mic'] = {
-  needs: [],
+  needs: ['tick'],
   create(box) {
     const state = h('span', 'fmic-state');
     const slider = h('input', 'fmic-slider');
     slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.step = '1';
     const mute = h('button', 'fmic-mute');
-    const root = h('div', 'fmic', h('div', 'fmic-head', h('span', null, 'МИКРОФОН'), state), h('div', 'fmic-row', slider, mute));
+    const level = h('i');
+    const root = h('div', 'fmic', h('div', 'fmic-head', h('span', null, 'МИКРОФОН'), state), h('div', 'fmic-row', slider, mute),
+      h('div', 'fmic-meter', level));
     box.append(root);
     let dragging = false, sendTimer = 0;
     slider.addEventListener('input', () => {
@@ -326,6 +331,22 @@ W['fork-mic'] = {
     };
     micListeners.add(show);
     show(micState);
-    return { update() {} };
+    // the voice level, ~10 times a second while this card is on the page on screen
+    let polling = false;
+    const pollLevel = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        while (root.isConnected && !document.hidden && micState?.id && root.closest('.page') === document.querySelectorAll('.page')[curPage]) {
+          try {
+            const d = await api('/controls/levels', 'GET', 2000);
+            const peak = (d?.devices || []).find((x) => x.id === micState.id)?.peak ?? 0;
+            level.style.width = Math.min(100, Math.sqrt(Math.max(0, peak)) * 100) + '%';
+          } catch (_) { await new Promise((r) => setTimeout(r, 1000)); }
+          await new Promise((r) => setTimeout(r, 90));
+        }
+      } finally { polling = false; level.style.width = '0'; }
+    };
+    return { update() { pollLevel(); } };
   },
 };
