@@ -32,6 +32,8 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
         public string Keys { get; set; } = "arrows";
         /// <summary>Size of the phone's cursor: 1 = about the size of a desktop cursor on that screen.</summary>
         public double CursorSize { get; set; } = 1.0;
+        /// <summary>The phone's monitor (ScreenShare.cs) only while the phone's panel is connected.</summary>
+        public bool MonitorWithPhone { get; set; } = true;
         /// <summary>How much of the edge leads to the phone, centred: 1 = all of it, 0.33 = the middle third.</summary>
         public double Zone { get; set; } = 0.33;
     }
@@ -157,6 +159,9 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         StartPanelOverrides(stoppingToken);
+#if WINDOWS
+        EnsureAutostartOnce();
+#endif
         _settings = Load();
         // edits to pointer.json apply at once (speed, size, edge, keyboard); turning it off or on takes a restart
         try
@@ -354,6 +359,29 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     private void HideShield()
     {
         if (_shield != 0) ShowWindow(_shield, 0);
+    }
+
+    /// <summary>Starts with Windows (once: turning it off in the tray menu afterwards stays off).</summary>
+    private void EnsureAutostartOnce()
+    {
+        var marker = Path.Combine(AppPaths.ConfigDir, "fork-autostart-set");
+        if (File.Exists(marker)) return;
+        try
+        {
+            if (!File.Exists(AppPaths.StartupShortcut))
+            {
+                var shellType = Type.GetTypeFromProgID("WScript.Shell")!;
+                dynamic shell = Activator.CreateInstance(shellType)!;
+                dynamic lnk = shell.CreateShortcut(AppPaths.StartupShortcut);
+                lnk.TargetPath = Environment.ProcessPath;
+                lnk.WorkingDirectory = Path.GetDirectoryName(Environment.ProcessPath);
+                lnk.Description = "PhoneBox agent";
+                lnk.Save();
+                log.LogInformation("autostart: on");
+            }
+            File.WriteAllText(marker, DateTime.Now.ToString("O"));
+        }
+        catch (Exception ex) { log.LogWarning(ex, "autostart could not be set"); }
     }
 
     private nint MouseHook(int code, nint wParam, nint lParam)

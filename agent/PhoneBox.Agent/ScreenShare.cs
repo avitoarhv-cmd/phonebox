@@ -171,11 +171,28 @@ public sealed partial class PointerShare
         string? placedFor = null;
         var tries = 0;
         string? lastDiag = null;
+        long phoneSeen = Environment.TickCount64, powerChanged = 0;
         while (!ct.IsCancellationRequested)
         {
             try
             {
+                // the phone's monitor exists only while the phone's panel is connected (pointer.json "monitorWithPhone"):
+                // with the phone off or unplugged, the cursor and new windows cannot wander onto an invisible screen
+                var now = Environment.TickCount64;
+                if (_target is not null) phoneSeen = now;
+                var want = !_settings.MonitorWithPhone || now - phoneSeen < 15000;
+                if (now - powerChanged > 4000 && FindVdd() is { } vdd && vdd.Attached != want)
+                {
+                    powerChanged = now;
+                    var r = want ? AttachVdd(vdd.Name, _primaryAny ?? FindMonitors().Primary) : DetachVdd(vdd.Name);
+                    Trace($"phone monitor {(want ? "switched ON (phone connected)" : "switched OFF (no phone)")}: {r}");
+                    log.LogInformation("phone monitor {State}: {Result}", want ? "on" : "off", r);
+                    placedFor = null;
+                    ct.WaitHandle.WaitOne(1500);
+                    continue;
+                }
                 var (vm, primary) = FindMonitors();
+                if (primary is not null) _primaryAny = primary;
                 if (vm is not null && primary is { } p)
                 {
                     // centred under the main monitor (once per size: the user may still move it by hand afterwards)
@@ -219,9 +236,50 @@ public sealed partial class PointerShare
             catch (Exception ex) { log.LogDebug(ex, "phone monitor check failed"); }
             ct.WaitHandle.WaitOne(500);
         }
+        // the agent is stopping: no phone's monitor without it
+        try { if (_settings.MonitorWithPhone && FindVdd() is { Attached: true } v) DetachVdd(v.Name); } catch { }
     }
 
-    private volatile VmInfo? _primary;
+    private volatile VmInfo? _primary, _primaryAny;
+
+    /// <summary>The Virtual Display Driver's display, attached to the desktop or not.</summary>
+    private static (string Name, bool Attached)? FindVdd()
+    {
+        var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf<DISPLAY_DEVICE>() };
+        for (uint i = 0; EnumDisplayDevicesW(null, i, ref dd, 0); i++, dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf<DISPLAY_DEVICE>() })
+        {
+            var name = dd.DeviceString ?? "";
+            if (name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase) || name.Contains("IddSample", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase))
+                return (dd.DeviceName, (dd.StateFlags & 1) != 0);
+        }
+        return null;
+    }
+
+    private int AttachVdd(string device, VmInfo? primary)
+    {
+        int w = 2340, h = 1080;
+        var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+        if (EnumDisplaySettingsExW(device, -2 /* ENUM_REGISTRY_SETTINGS */, ref mode, 0) && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0)
+        { w = mode.dmPelsWidth; h = mode.dmPelsHeight; }
+        else mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+        mode.dmFields = 0x20 | 0x80000 | 0x100000; // DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT
+        mode.dmPelsWidth = w;
+        mode.dmPelsHeight = h;
+        mode.dmPositionX = primary is { } p ? p.L + (p.W - w) / 2 : 0;
+        mode.dmPositionY = primary?.B ?? 1440;
+        var r = ChangeDisplaySettingsExW(device, ref mode, 0, 0x1 | 0x10000000, 0);
+        var apply = ChangeDisplaySettingsExW(null, 0, 0, 0, 0);
+        return r != 0 ? r : apply;
+    }
+
+    private static int DetachVdd(string device)
+    {
+        var mode = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>(), dmFields = 0x20 | 0x80000 | 0x100000 };
+        var r = ChangeDisplaySettingsExW(device, ref mode, 0, 0x1 | 0x10000000, 0);
+        var apply = ChangeDisplaySettingsExW(null, 0, 0, 0, 0);
+        return r != 0 ? r : apply;
+    }
     private int? _placeResult;
 
     private static List<VmInfo> _allMonitors = [];
