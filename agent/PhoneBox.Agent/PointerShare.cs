@@ -159,9 +159,6 @@ public sealed partial class PointerShare(ILogger<PointerShare> log) : Background
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         StartPanelOverrides(stoppingToken);
-#if WINDOWS
-        EnsureAutostartOnce();
-#endif
         _settings = Load();
         // edits to pointer.json apply at once (speed, size, edge, keyboard); turning it off or on takes a restart
         try
